@@ -1,0 +1,222 @@
+const BASE = '';
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, init);
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`;
+    try {
+      const body = await res.json();
+      msg = body.detail || body.error || msg;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  return res.json();
+}
+
+export const api = {
+  getState: () => req<any>('/api/studio/state'),
+  updateSettings: (data: Record<string, any>) =>
+    req('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }),
+
+  runPipeline: (category?: string, custom_topic = '', auto_publish = false) =>
+    req<any>('/api/pipeline/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ category, custom_topic, auto_publish }),
+    }),
+  cancelAllTasks: () => req<any>('/api/pipeline/cancel-all', { method: 'POST' }),
+  toggleAutoMode: (enabled: boolean) =>
+    req<any>('/api/pipeline/auto-mode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    }),
+  approveProject: (id: string) => req(`/api/projects/${id}/approve`, { method: 'POST' }),
+  rejectProject: (id: string, reason = 'Rejected manually by Admin') =>
+    req(`/api/projects/${id}/reject`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason }),
+    }),
+  publishProject: (
+    id: string,
+    payload:
+      | string
+      | {
+          mode?: 'auto' | 'public' | 'scheduled';
+          privacy_status?: string;
+          publish_at_iso?: string | null;
+          title?: string;
+          description?: string;
+          tags?: string[];
+          force_reanalyze?: boolean;
+        } = { mode: 'auto' }
+  ) =>
+    req<any>(`/api/projects/${id}/publish`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(
+        typeof payload === 'string' ? { mode: payload, privacy_status: payload } : payload
+      ),
+    }),
+  getAtlasAudienceWindows: (refresh = false) =>
+    req<any>(`/api/atlas/audience-windows?refresh=${refresh ? 'true' : 'false'}`),
+  atlasAnalyzeProject: (id: string) =>
+    req<any>(`/api/projects/${id}/atlas-analyze`, { method: 'POST' }),
+  setProjectSpeed: (id: string, speed: number) =>
+    req<{ ok: boolean; project_id: string; video_speed: number; duration_sec: number }>(`/api/projects/${id}/speed`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ speed }),
+    }),
+
+  // Connectors
+  getConnectors: () => req<{ connectors: any[]; templates: any[] }>('/api/connectors'),
+  autoDetect: () => req<any>('/api/connectors/autodetect', { method: 'POST' }),
+  saveConnector: (id: string, config?: Record<string, any>, secrets?: Record<string, string>) =>
+    req(`/api/connectors/${id}/save`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config, secrets }),
+    }),
+  testConnector: (id: string) => req<any>(`/api/connectors/${id}/test`, { method: 'POST' }),
+  addCustomConnector: (payload: Record<string, any>) =>
+    req('/api/connectors/custom', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  deleteCustomConnector: (id: string) => req(`/api/connectors/custom/${id}`, { method: 'DELETE' }),
+  startYoutubeOAuth: () => req<{ auth_url: string }>('/api/connectors/youtube/oauth/start'),
+  startYoutubeLoopbackOAuth: () => req<any>('/api/connectors/youtube/oauth/loopback', { method: 'POST' }),
+  exchangeYoutubeOAuthManual: (callback_url_or_code: string) =>
+    req<any>('/api/connectors/youtube/oauth/exchange', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ callback_url_or_code }),
+    }),
+  youtubeAuth: (payload: { mode: 'signin' | 'signup'; email: string; password: string; channel_url?: string }) =>
+    req<{ ok: boolean; connector: any }>('/api/connectors/youtube/auth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  youtubeSignout: () => req('/api/connectors/youtube/signout', { method: 'POST' }),
+  getYoutubeVideos: (max_results = 50) => req<any>(`/api/youtube/videos?max_results=${max_results}`),
+  editYoutubeVideo: (videoId: string, payload: { title: string; description: string; tags: string[]; privacy_status: string }) =>
+    req<any>(`/api/youtube/videos/${videoId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  deleteYoutubeVideo: (videoId: string) => req<any>(`/api/youtube/videos/${videoId}`, { method: 'DELETE' }),
+  runKairoAnalyze: () => req<any>('/api/kairo/analyze', { method: 'POST' }),
+  getKairoDirectives: () => req<{ directives: any }>('/api/kairo/directives'),
+  uploadYoutubeClientJson: (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return req('/api/connectors/youtube/oauth/upload-json', { method: 'POST', body: fd });
+  },
+  vidiqAuth: (payload: { mode: 'signin' | 'signup'; email: string; password: string; channel_url?: string; display_name?: string }) =>
+    req<{ ok: boolean; connector: any }>('/api/connectors/vidiq/auth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  vidiqSignout: () => req('/api/connectors/vidiq/signout', { method: 'POST' }),
+  elevenlabsAuth: (payload: { mode: 'signin' | 'signup'; email: string; password: string; free_voice?: string }) =>
+    req<{ ok: boolean; connector: any }>('/api/connectors/elevenlabs/auth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  elevenlabsSignout: () => req('/api/connectors/elevenlabs/signout', { method: 'POST' }),
+  scanLocalhostPorts: () => req<{ services: any[] }>('/api/connectors/localhost/scan', { method: 'POST' }),
+
+  // Credit-Free VidIQ Analytics, Keywords, Ideas & Direct Upload
+  getVidiqDashboard: () => req<any>('/api/vidiq/dashboard'),
+  researchVidiqKeywords: (q: string) => req<{ seed: string; keywords: any[] }>(`/api/vidiq/keywords?q=${encodeURIComponent(q)}`),
+  getVidiqDailyIdeas: (category = 'Minecraft Mysteries') =>
+    req<{ ideas: any[] }>('/api/vidiq/daily-ideas', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ category, count: 5 }),
+    }),
+  uploadDirectToYoutube: (formData: FormData) =>
+    req<any>('/api/vidiq/upload', { method: 'POST', body: formData }),
+
+  // Image Packs
+  getPacks: () => req<any>('/api/image-packs'),
+  getImages: (params: { pack_id?: string; emotion?: string; q?: string; role?: string; mc_category?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params.pack_id) qs.set('pack_id', params.pack_id);
+    if (params.emotion) qs.set('emotion', params.emotion);
+    if (params.q) qs.set('q', params.q);
+    if (params.role) qs.set('role', params.role);
+    if (params.mc_category) qs.set('mc_category', params.mc_category);
+    qs.set('limit', String(params.limit || 120));
+    return req<{ images: any[] }>(`/api/image-packs/images?${qs.toString()}`);
+  },
+  identifyAndDownloadMC: (text_or_words: string) =>
+    req<{ subjects: any[]; present_in_pack: any[]; downloaded: any[] }>('/api/image-packs/identify-download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text_or_words }),
+    }),
+  linkImageFolder: (folder_path: string, pack_name = '') =>
+    req('/api/image-packs/link-folder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folder_path, pack_name }),
+    }),
+  uploadImagePack: (formData: FormData) =>
+    req('/api/image-packs/upload', { method: 'POST', body: formData }),
+  analyzeImages: (pack_id = '', max_items = 120, force_vision = false) =>
+    req<any>('/api/image-packs/analyze', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pack_id, max_items, force_vision }),
+    }),
+
+  // Gameplay
+  getGameplay: () => req<{ items: any[] }>('/api/gameplay'),
+  uploadGameplay: (formData: FormData) =>
+    req('/api/gameplay/upload', { method: 'POST', body: formData }),
+  linkGameplayFolder: (folder_path: string) =>
+    req<{ added: number; items: any[] }>('/api/gameplay/link-folder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folder_path }),
+    }),
+  deleteGameplay: (id: string) => req(`/api/gameplay/${id}`, { method: 'DELETE' }),
+
+  // Channels & Research
+  getChannels: () => req<any>('/api/channels'),
+  analyzeChannel: (role: 'mine' | 'example', url_or_handle = '') =>
+    req<any>('/api/channels/analyze', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role, url_or_handle }),
+    }),
+  researchTopics: (category: string, count = 5) =>
+    req<{ topics: any[] }>('/api/channels/research-topics', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ category, count }),
+    }),
+
+  // Schedule
+  getSchedule: () => req<any>('/api/schedule'),
+  saveSchedule: (data: Record<string, any>) =>
+    req<any>('/api/schedule', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    }),
+
+  // Expert HR & Persistent Skill Memories (Mira)
+  getHrOverview: () => req<{ agents: any[] }>('/api/hr/overview'),
+  runHrInspection: () => req<any>('/api/hr/inspect', { method: 'POST' }),
+};
