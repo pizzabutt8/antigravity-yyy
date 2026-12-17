@@ -32,6 +32,22 @@ _ACTIVE_FLOWS: dict[str, Flow] = {}
 _LAST_FLOW_REDIRECT: str = "http://localhost:8000/api/connectors/youtube/oauth/callback"
 
 
+def _youtube_oauth_redirect_uri(configured_uri: str) -> str:
+    """Prefer the public deployment URL over a localhost URI saved on the connector."""
+    public_base_url = (
+        os.getenv("PUBLIC_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or ""
+    ).strip().rstrip("/")
+    if not public_base_url:
+        return configured_uri or _LAST_FLOW_REDIRECT
+
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(public_base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.path or parsed.query or parsed.fragment:
+        raise ValueError("PUBLIC_BASE_URL must be an origin such as https://example.onrender.com.")
+    return f"{public_base_url}/api/connectors/youtube/oauth/callback"
+
+
 def _build_google_creds(require_oauth: bool = True) -> Credentials | None:
     yt = get_connector_with_secrets("youtube")
     tok = (yt or {}).get("_secrets", {}).get("oauth_token_json")
@@ -83,7 +99,7 @@ def start_youtube_oauth() -> str:
     sec = yt["_secrets"]
     client_id = cfg.get("client_id", "").strip()
     client_secret = sec.get("client_secret", "").strip()
-    redirect_uri = (cfg.get("redirect_uri") or "http://localhost:8000/api/connectors/youtube/oauth/callback").strip()
+    redirect_uri = _youtube_oauth_redirect_uri((cfg.get("redirect_uri") or "").strip())
     if not client_id or not client_secret:
         raise ValueError("Enter your Google OAuth Client ID and Client Secret in the YouTube connector first.")
 

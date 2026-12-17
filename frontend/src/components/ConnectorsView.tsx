@@ -4,6 +4,10 @@ import { api } from '../api';
 import { ConnectorItem, ConnectorTemplate } from '../types';
 
 export const ConnectorsView: React.FC = () => {
+  const isLocalHost = ['localhost', '127.0.0.1'].includes(window.location.hostname);
+  const youtubeRedirectUri = isLocalHost
+    ? 'http://localhost:8000/api/connectors/youtube/oauth/callback'
+    : `${window.location.origin}/api/connectors/youtube/oauth/callback`;
   const [connectors, setConnectors] = useState<ConnectorItem[]>([]);
   const [templates, setTemplates] = useState<ConnectorTemplate[]>([]);
   const [drafts, setDrafts] = useState<Record<string, { config: Record<string, any>; secrets: Record<string, string> }>>({});
@@ -100,7 +104,11 @@ export const ConnectorsView: React.FC = () => {
     setBusyId('youtube_oauth');
     try {
       const d = drafts['youtube'];
-      await api.saveConnector('youtube', d?.config, d?.secrets);
+      await api.saveConnector(
+        'youtube',
+        { ...d?.config, redirect_uri: youtubeRedirectUri },
+        d?.secrets
+      );
       const res = await api.startYoutubeOAuth();
       window.open(res.auth_url, '_blank', 'noopener,noreferrer');
       setToast('Opened Google OAuth window. Complete sign-in, then click Save & Test Connection.');
@@ -902,16 +910,15 @@ export const ConnectorsView: React.FC = () => {
                           </div>
                           <div className="flex gap-1.5">
                             <input
-                              value={d.config.redirect_uri || 'http://localhost:8000/api/connectors/youtube/oauth/callback'}
+                              value={youtubeRedirectUri}
                               onChange={(e) => updateDraft(c.id, 'config', 'redirect_uri', e.target.value)}
                               className="flex-1 px-2.5 py-1 rounded bg-[#151b2b] border border-slate-700 text-[10.5px] font-mono text-cyan-200"
                             />
                             <button
                               type="button"
                               onClick={() => {
-                                const uri = d.config.redirect_uri || 'http://localhost:8000/api/connectors/youtube/oauth/callback';
-                                navigator.clipboard?.writeText(uri);
-                                setToast(`Copied: ${uri} — paste in Google Cloud Authorized redirect URIs!`);
+                                navigator.clipboard?.writeText(youtubeRedirectUri);
+                                setToast(`Copied: ${youtubeRedirectUri} — paste in Google Cloud Authorized redirect URIs!`);
                               }}
                               className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[10.5px] font-bold text-white cursor-pointer"
                             >
