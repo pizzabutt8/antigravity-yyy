@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
+import os
+import secrets
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -10,7 +14,7 @@ from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -111,6 +115,45 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.get("/healthz")
+async def health_check():
+    return {"status": "ok"}
+
+
+@app.middleware("http")
+async def require_app_auth(request: Request, call_next):
+    auth_required = os.getenv("APP_AUTH_REQUIRED", "").lower() in {"1", "true", "yes"}
+    if not auth_required or request.url.path == "/healthz":
+        return await call_next(request)
+
+    expected_username = os.getenv("APP_USERNAME", "")
+    expected_password = os.getenv("APP_PASSWORD", "")
+    if not expected_username or not expected_password:
+        return PlainTextResponse("Application authentication is not configured.", status_code=503)
+
+    authorization = request.headers.get("authorization", "")
+    scheme, separator, encoded_credentials = authorization.partition(" ")
+    if scheme.lower() != "basic" or not separator:
+        encoded_credentials = ""
+
+    try:
+        credentials = base64.b64decode(encoded_credentials, validate=True).decode("utf-8")
+        username, password = credentials.split(":", 1)
+    except (ValueError, UnicodeDecodeError, binascii.Error):
+        username, password = "", ""
+
+    valid_username = secrets.compare_digest(username.encode(), expected_username.encode())
+    valid_password = secrets.compare_digest(password.encode(), expected_password.encode())
+    if not (valid_username and valid_password):
+        return PlainTextResponse(
+            "Authentication required.",
+            status_code=401,
+            headers={"WWW-Authenticate": 'Basic realm="Auto-Shorts AI Studio"'},
+        )
+
+    return await call_next(request)
 
 
 def _studio_snapshot() -> dict[str, Any]:
