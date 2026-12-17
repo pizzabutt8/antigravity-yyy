@@ -39,6 +39,7 @@ from backend.services.connectors import (
     elevenlabs_auth_action,
     elevenlabs_signout,
     import_youtube_oauth_client_json,
+    initialize_connector_store,
     list_connectors,
     save_connector_credentials,
     scan_localhost_ports,
@@ -99,6 +100,7 @@ from backend.services.youtube_publisher import (
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
+    initialize_connector_store()
     try:
         retag_pack_minecraft_taxonomy()
     except Exception:

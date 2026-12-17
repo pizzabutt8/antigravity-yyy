@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -20,6 +21,9 @@ def utc_now() -> str:
 
 
 def _get_fernet() -> Fernet:
+    configured_key = os.getenv("CONNECTOR_ENCRYPTION_KEY", "").strip()
+    if configured_key:
+        return Fernet(configured_key.encode("ascii"))
     if SECRETS_KEY_PATH.exists():
         key = SECRETS_KEY_PATH.read_bytes().strip()
     else:

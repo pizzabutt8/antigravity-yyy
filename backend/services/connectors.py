@@ -11,9 +11,12 @@ import uuid
 from typing import Any
 
 import httpx
+from cryptography.fernet import Fernet, InvalidToken
 
-from backend.config import FFMPEG_BIN, NODE_BIN
+from backend.config import FFMPEG_BIN, NODE_BIN, SECRETS_KEY_PATH
 from backend.db import decrypt_secret, encrypt_secret, get_conn, log_activity, utc_now
+
+_CONNECTOR_STORE_TABLE = "studio_connectors"
 
 CONNECTOR_TEMPLATES = [
     {
@@ -82,6 +85,142 @@ CONNECTOR_TEMPLATES = [
 ]
 
 
+def _supabase_store_config() -> tuple[str, str] | None:
+    url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+    secret_key = os.getenv("SUPABASE_SECRET_KEY", "").strip()
+    if not url and not secret_key:
+        return None
+    if not url or not secret_key:
+        raise RuntimeError("Both SUPABASE_URL and SUPABASE_SECRET_KEY must be configured.")
+    if not url.startswith("https://"):
+        raise RuntimeError("SUPABASE_URL must use HTTPS.")
+    if not os.getenv("CONNECTOR_ENCRYPTION_KEY", "").strip():
+        raise RuntimeError(
+            "CONNECTOR_ENCRYPTION_KEY is required when persistent connector storage is enabled."
+        )
+    return url, secret_key
+
+
+def _supabase_request(
+    method: str,
+    *,
+    params: dict[str, str] | None = None,
+    payload: Any = None,
+    prefer: str = "",
+) -> Any:
+    config = _supabase_store_config()
+    if config is None:
+        raise RuntimeError("Supabase connector storage is not configured.")
+    url, secret_key = config
+    headers = {
+        "apikey": secret_key,
+        "Authorization": f"Bearer {secret_key}",
+        "Content-Type": "application/json",
+    }
+    if prefer:
+        headers["Prefer"] = prefer
+    response = httpx.request(
+        method,
+        f"{url}/rest/v1/{_CONNECTOR_STORE_TABLE}",
+        params=params,
+        json=payload,
+        headers=headers,
+        timeout=15.0,
+    )
+    if response.is_error:
+        raise RuntimeError(
+            f"Persistent connector storage returned HTTP {response.status_code}. "
+            "Check the Supabase URL, API key, table schema, and grants."
+        )
+    return response.json() if response.content else None
+
+
+def _remote_connector(connector_id: str) -> dict[str, Any] | None:
+    rows = _supabase_request(
+        "GET",
+        params={"select": "*", "id": f"eq.{connector_id}", "limit": "1"},
+    )
+    return _decode_remote_connector(rows[0]) if rows else None
+
+
+def _validate_remote_secrets(rows: list[dict[str, Any]], key: bytes) -> None:
+    fernet = Fernet(key)
+    for row in rows:
+        for field in ("config_json", "secrets_enc"):
+            if not row.get(field):
+                continue
+            try:
+                fernet.decrypt(row[field].encode("ascii"))
+                if field == "config_json":
+                    json.loads(fernet.decrypt(row[field].encode("ascii")).decode("utf-8"))
+            except (InvalidToken, ValueError, json.JSONDecodeError) as exc:
+                raise RuntimeError(
+                    "CONNECTOR_ENCRYPTION_KEY does not match the key used for stored connector secrets."
+                ) from exc
+
+
+def _decode_remote_connector(row: dict[str, Any]) -> dict[str, Any]:
+    decoded = dict(row)
+    config_json = decrypt_secret(decoded["config_json"])
+    if not config_json:
+        raise RuntimeError(
+            "Stored connector settings could not be decrypted. Check CONNECTOR_ENCRYPTION_KEY."
+        )
+    decoded["config_json"] = config_json
+    return decoded
+
+
+def _reencrypt_local_secrets(row: dict[str, Any], key: bytes) -> dict[str, Any]:
+    fernet = Fernet(key)
+    config_json = row.get("config_json") or "{}"
+    row["config_json"] = fernet.encrypt(config_json.encode("utf-8")).decode("ascii")
+    encrypted = row.get("secrets_enc", "")
+    if not encrypted:
+        return row
+    try:
+        fernet.decrypt(encrypted.encode("ascii"))
+        return row
+    except (InvalidToken, ValueError):
+        if not SECRETS_KEY_PATH.exists():
+            raise RuntimeError(
+                "Existing local connector secrets cannot be migrated: the original encryption key is missing."
+            )
+        try:
+            local_fernet = Fernet(SECRETS_KEY_PATH.read_bytes().strip())
+            plaintext = local_fernet.decrypt(encrypted.encode("ascii"))
+        except (InvalidToken, ValueError) as exc:
+            raise RuntimeError(
+                "Existing local connector secrets could not be decrypted for migration."
+            ) from exc
+        row["secrets_enc"] = fernet.encrypt(plaintext).decode("ascii")
+        return row
+
+
+def initialize_connector_store() -> None:
+    """Migrate local connectors once, then use Supabase as their durable store."""
+    config = _supabase_store_config()
+    if config is None:
+        return
+
+    key = os.environ["CONNECTOR_ENCRYPTION_KEY"].strip().encode("ascii")
+    Fernet(key)
+    rows = _supabase_request("GET", params={"select": "*"})
+    if rows:
+        _validate_remote_secrets(rows, key)
+        return
+
+    with get_conn() as conn:
+        local_rows = [dict(row) for row in conn.execute("SELECT * FROM connectors").fetchall()]
+    migrated_rows = [_reencrypt_local_secrets(row, key) for row in local_rows]
+    if migrated_rows:
+        _supabase_request(
+            "POST",
+            params={"on_conflict": "id"},
+            payload=migrated_rows,
+            prefer="resolution=merge-duplicates,return=minimal",
+        )
+
+
 def _row_to_connector(row: Any, include_secrets_mask: bool = True) -> dict[str, Any]:
     secrets = {}
     if row["secrets_enc"]:
@@ -113,15 +252,67 @@ def _row_to_connector(row: Any, include_secrets_mask: bool = True) -> dict[str, 
 
 
 def list_connectors() -> list[dict[str, Any]]:
+    if _supabase_store_config() is not None:
+        rows = _supabase_request(
+            "GET",
+            params={"select": "*", "order": "is_custom.asc,category.asc,name.asc"},
+        )
+        return [
+            _row_to_connector(_decode_remote_connector(row), include_secrets_mask=True)
+            for row in rows
+        ]
     with get_conn() as conn:
         rows = conn.execute("SELECT * FROM connectors ORDER BY is_custom ASC, category ASC, name ASC").fetchall()
         return [_row_to_connector(r, include_secrets_mask=True) for r in rows]
 
 
 def get_connector_with_secrets(connector_id: str) -> dict[str, Any] | None:
+    if _supabase_store_config() is not None:
+        row = _remote_connector(connector_id)
+        return _row_to_connector(row, include_secrets_mask=False) if row else None
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM connectors WHERE id = ?", (connector_id,)).fetchone()
         return _row_to_connector(row, include_secrets_mask=False) if row else None
+
+
+def _updated_connector_record(
+    row: Any,
+    config_updates: dict[str, Any] | None,
+    secret_updates: dict[str, str] | None,
+    status: str | None,
+    last_error: str | None,
+    remove_secret_keys: list[str] | None,
+    last_tested_at: str | None,
+) -> dict[str, Any]:
+    cfg = json.loads(row["config_json"] or "{}")
+    if config_updates:
+        cfg.update(config_updates)
+    secrets = {}
+    if row["secrets_enc"]:
+        decrypted = decrypt_secret(row["secrets_enc"])
+        if not decrypted:
+            raise RuntimeError(f"Stored secrets for connector '{row['id']}' could not be decrypted.")
+        secrets = json.loads(decrypted)
+    if secret_updates:
+        for key, value in secret_updates.items():
+            if value is not None and str(value).strip() and not str(value).startswith("••••"):
+                secrets[key] = str(value).strip()
+    for key in remove_secret_keys or []:
+        secrets.pop(key, None)
+
+    updated = dict(row)
+    updated.update(
+        {
+            "config_json": json.dumps(cfg),
+            "secrets_enc": encrypt_secret(json.dumps(secrets)) if secrets else "",
+            "status": status or row["status"],
+            "last_error": last_error if last_error is not None else row["last_error"],
+            "updated_at": utc_now(),
+        }
+    )
+    if last_tested_at is not None:
+        updated["last_tested_at"] = last_tested_at
+    return updated
 
 
 def save_connector_credentials(
@@ -130,37 +321,62 @@ def save_connector_credentials(
     secret_updates: dict[str, str] | None = None,
     status: str | None = None,
     last_error: str | None = None,
+    remove_secret_keys: list[str] | None = None,
+    last_tested_at: str | None = None,
 ) -> dict[str, Any]:
-    with get_conn() as conn:
-        row = conn.execute("SELECT * FROM connectors WHERE id = ?", (connector_id,)).fetchone()
+    remote = _supabase_store_config() is not None
+    if remote:
+        row = _remote_connector(connector_id)
         if not row:
             raise ValueError(f"Connector '{connector_id}' not found")
-        cfg = json.loads(row["config_json"] or "{}")
-        if config_updates:
-            cfg.update(config_updates)
-        secrets = {}
-        if row["secrets_enc"]:
-            try:
-                secrets = json.loads(decrypt_secret(row["secrets_enc"]) or "{}")
-            except Exception:
-                secrets = {}
-        if secret_updates:
-            for k, v in secret_updates.items():
-                if v is not None and str(v).strip() and not str(v).startswith("••••"):
-                    secrets[k] = str(v).strip()
-        enc = encrypt_secret(json.dumps(secrets)) if secrets else row["secrets_enc"]
-        new_status = status or row["status"]
-        err = last_error if last_error is not None else row["last_error"]
-        conn.execute(
-            """
-            UPDATE connectors
-            SET config_json = ?, secrets_enc = ?, status = ?, last_error = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            (json.dumps(cfg), enc, new_status, err, utc_now(), connector_id),
+        updated = _updated_connector_record(
+            row, config_updates, secret_updates, status, last_error, remove_secret_keys, last_tested_at
         )
-        updated = conn.execute("SELECT * FROM connectors WHERE id = ?", (connector_id,)).fetchone()
-        return _row_to_connector(updated, include_secrets_mask=True)
+        result = _supabase_request(
+            "PATCH",
+            params={"id": f"eq.{connector_id}"},
+            payload={
+                key: encrypt_secret(updated[key]) if key == "config_json" else updated[key]
+                for key in (
+                    "config_json",
+                    "secrets_enc",
+                    "status",
+                    "last_error",
+                    "updated_at",
+                    "last_tested_at",
+                )
+            },
+            prefer="return=representation",
+        )
+        if not result:
+            raise RuntimeError(f"Persistent connector storage did not update '{connector_id}'.")
+        updated = _decode_remote_connector(result[0])
+    else:
+        with get_conn() as conn:
+            row = conn.execute("SELECT * FROM connectors WHERE id = ?", (connector_id,)).fetchone()
+            if not row:
+                raise ValueError(f"Connector '{connector_id}' not found")
+            updated = _updated_connector_record(
+                row, config_updates, secret_updates, status, last_error, remove_secret_keys, last_tested_at
+            )
+            conn.execute(
+                """
+                UPDATE connectors
+                SET config_json = ?, secrets_enc = ?, status = ?, last_error = ?,
+                    updated_at = ?, last_tested_at = ?
+                WHERE id = ?
+                """,
+                (
+                    updated["config_json"],
+                    updated["secrets_enc"],
+                    updated["status"],
+                    updated["last_error"],
+                    updated["updated_at"],
+                    updated.get("last_tested_at"),
+                    connector_id,
+                ),
+            )
+    return _row_to_connector(updated, include_secrets_mask=True)
 
 
 def add_custom_connector(
@@ -175,6 +391,32 @@ def add_custom_connector(
     cid = re.sub(r"[^a-z0-9_]+", "_", name.lower()).strip("_")[:28] + "_" + uuid.uuid4().hex[:6]
     enc = encrypt_secret(json.dumps({k: v for k, v in secrets.items() if v})) if secrets else ""
     now = utc_now()
+    if _supabase_store_config() is not None:
+        row = {
+            "id": cid,
+            "name": name,
+            "category": category,
+            "kind": kind,
+            "description": description,
+            "status": "configured",
+            "config_json": encrypt_secret(json.dumps(config)),
+            "secrets_enc": enc,
+            "capabilities_json": json.dumps(capabilities or ["custom"]),
+            "is_custom": True,
+            "last_tested_at": None,
+            "last_error": "",
+            "updated_at": now,
+        }
+        result = _supabase_request(
+            "POST",
+            params={"on_conflict": "id"},
+            payload=row,
+            prefer="resolution=merge-duplicates,return=representation",
+        )
+        if not result:
+            raise RuntimeError("Persistent connector storage did not return the saved custom connector.")
+        log_activity("System", f"Added new connector: {name}")
+        return _row_to_connector(_decode_remote_connector(result[0]), include_secrets_mask=True)
     with get_conn() as conn:
         conn.execute(
             """
@@ -190,6 +432,12 @@ def add_custom_connector(
 
 
 def delete_custom_connector(connector_id: str) -> None:
+    if _supabase_store_config() is not None:
+        _supabase_request(
+            "DELETE",
+            params={"id": f"eq.{connector_id}", "is_custom": "eq.true"},
+        )
+        return
     with get_conn() as conn:
         conn.execute("DELETE FROM connectors WHERE id = ? AND is_custom = 1", (connector_id,))
 
@@ -462,8 +710,7 @@ async def test_connector(connector_id: str) -> dict[str, Any]:
         err = str(exc)
         save_connector_credentials(connector_id, status="error", last_error=err)
 
-    with get_conn() as conn:
-        conn.execute("UPDATE connectors SET last_tested_at = ? WHERE id = ?", (now, connector_id))
+    save_connector_credentials(connector_id, last_tested_at=now)
 
     return {"ok": ok, "error": err, "details": details, "connector": get_connector_with_secrets(connector_id)}
 
@@ -711,23 +958,13 @@ def youtube_direct_auth_action(
 
 
 def youtube_signout() -> dict[str, Any]:
-    with get_conn() as conn:
-        row = conn.execute("SELECT secrets_enc, config_json FROM connectors WHERE id = 'youtube'").fetchone()
-    secrets = {}
-    if row and row["secrets_enc"]:
-        try:
-            secrets = json.loads(decrypt_secret(row["secrets_enc"]) or "{}")
-        except Exception:
-            secrets = {}
-    secrets.pop("oauth_token_json", None)
-    enc = encrypt_secret(json.dumps(secrets)) if secrets else ""
-    cfg = json.loads(row["config_json"] or "{}") if row else {}
-    cfg.update({"account_email": "", "signed_in_at": "", "channel_title": "", "channel_id": ""})
-    with get_conn() as conn:
-        conn.execute(
-            "UPDATE connectors SET config_json = ?, secrets_enc = ?, status = 'disconnected', last_error = '', updated_at = ? WHERE id = 'youtube'",
-            (json.dumps(cfg), enc, utc_now()),
-        )
+    save_connector_credentials(
+        "youtube",
+        config_updates={"account_email": "", "signed_in_at": "", "channel_title": "", "channel_id": ""},
+        status="disconnected",
+        last_error="",
+        remove_secret_keys=["oauth_token_json"],
+    )
     log_activity("System", "Signed out of YouTube Channel & Studio connector")
     return get_connector_with_secrets("youtube") or {}
 
