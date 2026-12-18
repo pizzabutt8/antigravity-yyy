@@ -1,7 +1,51 @@
 import React, { useEffect, useState } from 'react';
-import { BarChart3, Cable, CheckCircle2, ExternalLink, LogOut, Mic, Plus, RefreshCw, Server, Trash2, Upload, Zap } from 'lucide-react';
+import { BarChart3, Cable, CheckCircle2, ExternalLink, LogOut, Mic, Plus, RefreshCw, Trash2, Upload } from 'lucide-react';
 import { api } from '../api';
 import { ConnectorItem, ConnectorTemplate } from '../types';
+
+type AIProvider = {
+  id: string;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  model: string;
+  vision_model: string;
+  configured: boolean;
+  key_source: string;
+  cooldown_seconds: number;
+  last_error: string;
+  usage: {
+    requests_today: number;
+    tokens_today: number;
+    estimated_cost_today_usd: number | null;
+    last_request: { error_message?: string } | null;
+  };
+};
+
+type AIProviderDraft = {
+  enabled: boolean;
+  priority: number;
+  model: string;
+  vision_model: string;
+  api_key: string;
+};
+
+type AIProviderModel = {
+  id: string;
+  supports_vision: boolean | null;
+  pricing: { prompt: number; completion: number } | null;
+};
+
+type AIUsageEvent = {
+  provider_id: string;
+  model: string;
+  outcome: string;
+  status_code: number | null;
+  total_tokens: number | null;
+  estimated_cost_usd: number | null;
+  duration_ms: number;
+  created_at: string;
+};
 
 export const ConnectorsView: React.FC = () => {
   const isLocalHost = ['localhost', '127.0.0.1'].includes(window.location.hostname);
@@ -10,6 +54,11 @@ export const ConnectorsView: React.FC = () => {
     : `${window.location.origin}/api/connectors/youtube/oauth/callback`;
   const [connectors, setConnectors] = useState<ConnectorItem[]>([]);
   const [templates, setTemplates] = useState<ConnectorTemplate[]>([]);
+  const [aiProviders, setAiProviders] = useState<AIProvider[]>([]);
+  const [aiProviderDrafts, setAiProviderDrafts] = useState<Record<string, AIProviderDraft>>({});
+  const [aiProviderModels, setAiProviderModels] = useState<Record<string, AIProviderModel[]>>({});
+  const [aiUsageEvents, setAiUsageEvents] = useState<AIUsageEvent[]>([]);
+  const [aiProviderBusy, setAiProviderBusy] = useState('');
   const [drafts, setDrafts] = useState<Record<string, { config: Record<string, any>; secrets: Record<string, string> }>>({});
   const [busyId, setBusyId] = useState<string>('');
   const [toast, setToast] = useState('');
@@ -33,8 +82,6 @@ export const ConnectorsView: React.FC = () => {
   const [ytChannelUrl, setYtChannelUrl] = useState('');
   const [ytPasteUrl, setYtPasteUrl] = useState('');
 
-  const [localhostServices, setLocalhostServices] = useState<any[]>([]);
-
   const [newConn, setNewConn] = useState({
     name: '',
     category: 'custom',
@@ -57,9 +104,84 @@ export const ConnectorsView: React.FC = () => {
     setDrafts(init);
   };
 
+  const refreshAIProviders = async () => {
+    const [result, usage] = await Promise.all([api.getAIProviders(), api.getAIUsage()]);
+    const providers = result.providers as AIProvider[];
+    setAiProviders(providers);
+    setAiUsageEvents(usage.events as AIUsageEvent[]);
+    setAiProviderDrafts(
+      Object.fromEntries(
+        providers.map((provider) => [
+          provider.id,
+          {
+            enabled: provider.enabled,
+            priority: provider.priority,
+            model: provider.model,
+            vision_model: provider.vision_model,
+            api_key: '',
+          },
+        ])
+      )
+    );
+  };
+
   useEffect(() => {
     load().catch(() => {});
+    refreshAIProviders().catch((err: any) => setToast(`❌ ${err.message}`));
   }, []);
+
+  const updateAIProviderDraft = (providerId: string, key: keyof AIProviderDraft, value: string | number | boolean) => {
+    setAiProviderDrafts((current) => ({
+      ...current,
+      [providerId]: { ...current[providerId], [key]: value },
+    }));
+  };
+
+  const handleLoadAIProviderModels = async (providerId: string) => {
+    setAiProviderBusy(providerId);
+    try {
+      const result = await api.getAIProviderModels(providerId);
+      setAiProviderModels((current) => ({ ...current, [providerId]: result.models }));
+      setToast(`Loaded ${result.models.length} currently listed model(s) for ${providerId}.`);
+    } catch (err: any) {
+      setToast(`❌ ${err.message}`);
+      await refreshAIProviders().catch(() => {});
+    } finally {
+      setAiProviderBusy('');
+    }
+  };
+
+  const handleSaveAIProvider = async (provider: AIProvider) => {
+    const draft = aiProviderDrafts[provider.id];
+    if (!draft) return;
+    setAiProviderBusy(provider.id);
+    try {
+      await api.updateAIProvider(provider.id, {
+        ...draft,
+        api_key: draft.api_key || undefined,
+      });
+      setToast(`Saved ${provider.name} settings.`);
+      await refreshAIProviders();
+    } catch (err: any) {
+      setToast(`❌ ${err.message}`);
+    } finally {
+      setAiProviderBusy('');
+    }
+  };
+
+  const handleTestAIProvider = async (provider: AIProvider) => {
+    setAiProviderBusy(provider.id);
+    try {
+      const result = await api.testAIProvider(provider.id);
+      setToast(`✅ ${provider.name} test passed with ${result.model}.`);
+      await refreshAIProviders();
+    } catch (err: any) {
+      setToast(`❌ ${err.message}`);
+      await refreshAIProviders().catch(() => {});
+    } finally {
+      setAiProviderBusy('');
+    }
+  };
 
   const updateDraft = (id: string, fieldType: 'config' | 'secrets', key: string, val: any) => {
     setDrafts((prev) => ({
@@ -82,19 +204,6 @@ export const ConnectorsView: React.FC = () => {
       await load();
     } catch (err: any) {
       setToast(`❌ ${err.message}`);
-    } finally {
-      setBusyId('');
-    }
-  };
-
-  const handleAutoDetect = async () => {
-    setBusyId('autodetect');
-    try {
-      const res = await api.autoDetect();
-      setToast(
-        `Auto-scan complete: Ollama models [${(res.ollama_models || []).join(', ') || 'none'}], Env keys [${(res.env_keys_found || []).join(', ') || 'none'}]`
-      );
-      await load();
     } finally {
       setBusyId('');
     }
@@ -238,22 +347,6 @@ export const ConnectorsView: React.FC = () => {
     setBusyId('');
   };
 
-  const handleScanLocalhost = async () => {
-    setBusyId('localhost_scan');
-    setToast('');
-    try {
-      const res = await api.scanLocalhostPorts();
-      setLocalhostServices(res.services || []);
-      setToast(
-        res.services?.length
-          ? `✅ Found ${res.services.length} running localhost server(s)! Click any detected service to apply.`
-          : 'No local API ports responded right now — enter any http://localhost:<PORT> URL manually.'
-      );
-    } finally {
-      setBusyId('');
-    }
-  };
-
   const handleUploadClientJson = async (file: File | undefined) => {
     if (!file) return;
     setBusyId('youtube');
@@ -322,18 +415,10 @@ export const ConnectorsView: React.FC = () => {
             Connectors Hub (ChatGPT-Style Apps & APIs)
           </h2>
           <p className="text-xs text-slate-400">
-            Connect your Localhost API (FreeLLMAPI, LM Studio, Ollama), Voice Studio, YouTube OAuth, VidIQ Growth, or any custom REST/Webhook endpoints.
+            Configure AI providers above, and manage Voice Studio, YouTube OAuth, VidIQ Growth, and other existing integrations here.
           </p>
         </div>
         <div className="flex gap-2">
-          <button
-            onClick={handleAutoDetect}
-            disabled={busyId === 'autodetect'}
-            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 flex items-center gap-1.5 cursor-pointer"
-          >
-            <Zap className="w-3.5 h-3.5 text-emerald-400" />
-            Auto-Detect Local Models & Keys
-          </button>
           <button
             onClick={() => setShowAddModal(true)}
             className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
@@ -350,8 +435,199 @@ export const ConnectorsView: React.FC = () => {
         </div>
       )}
 
+      <div className="rounded-2xl bg-[#151b2b] border border-slate-800 p-4 space-y-4">
+        <div>
+          <div className="text-sm font-extrabold text-white">Multi-provider AI Gateway</div>
+          <p className="text-[11px] text-slate-400 mt-1">
+            Requests stay on the backend. Providers are tried in priority order only for rate limits, quota errors,
+            temporary server failures, or timeouts. Free tiers have changing limits and are not unlimited.
+          </p>
+          <div className="flex flex-wrap gap-3 mt-2 text-[10px]">
+            <a className="text-sky-300 hover:underline" href="https://aistudio.google.com/app/apikey" target="_blank" rel="noreferrer">Gemini API key</a>
+            <a className="text-sky-300 hover:underline" href="https://console.groq.com/keys" target="_blank" rel="noreferrer">Groq API key</a>
+            <a className="text-sky-300 hover:underline" href="https://cloud.cerebras.ai/platform/" target="_blank" rel="noreferrer">Cerebras API key</a>
+            <a className="text-sky-300 hover:underline" href="https://openrouter.ai/settings/keys" target="_blank" rel="noreferrer">OpenRouter API key</a>
+          </div>
+        </div>
+        <div className="grid md:grid-cols-2 gap-3">
+          {aiProviders.map((provider) => {
+            const draft = aiProviderDrafts[provider.id];
+            const models = aiProviderModels[provider.id] || [];
+            const latestError = provider.usage.last_request?.error_message || provider.last_error;
+            const cost = provider.usage.estimated_cost_today_usd;
+            return (
+              <div key={provider.id} className="rounded-xl bg-[#0e1422] border border-slate-800 p-3 space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-extrabold text-white">{provider.name}</span>
+                      <span className={`px-1.5 py-0.5 rounded-full text-[9px] font-bold ${provider.configured ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-800 text-slate-400'}`}>
+                        {provider.configured ? (provider.enabled ? 'Ready' : 'Key saved') : 'No key'}
+                      </span>
+                    </div>
+                    {provider.cooldown_seconds > 0 && (
+                      <div className="text-[10px] text-amber-300 mt-1">Cooling down ({provider.cooldown_seconds}s)</div>
+                    )}
+                  </div>
+                  {draft && (
+                    <label className="flex items-center gap-1.5 text-[10px] text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={draft.enabled}
+                        onChange={(event) => updateAIProviderDraft(provider.id, 'enabled', event.target.checked)}
+                      />
+                      Enabled
+                    </label>
+                  )}
+                </div>
+
+                {draft && (
+                  <>
+                    {provider.key_source === 'environment' ? (
+                      <div className="text-[10px] text-emerald-300">API key is set in backend environment ({provider.id}).</div>
+                    ) : (
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        placeholder={provider.configured ? 'Key saved securely; enter to replace' : 'Provider API key'}
+                        value={draft.api_key}
+                        onChange={(event) => updateAIProviderDraft(provider.id, 'api_key', event.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-[#080c14] border border-slate-700 text-xs text-white"
+                      />
+                    )}
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="text-[10px] text-slate-400">
+                        Priority
+                        <select
+                          value={draft.priority}
+                          onChange={(event) => updateAIProviderDraft(provider.id, 'priority', Number(event.target.value))}
+                          className="mt-1 w-full px-2 py-1.5 rounded-lg bg-[#080c14] border border-slate-700 text-xs text-white"
+                        >
+                          {[1, 2, 3, 4].map((priority) => <option key={priority} value={priority}>{priority}</option>)}
+                        </select>
+                      </label>
+                      <div className="flex items-end">
+                        <button
+                          onClick={() => handleLoadAIProviderModels(provider.id)}
+                          disabled={!provider.configured || aiProviderBusy === provider.id}
+                          className="w-full px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-[10px] font-bold text-white"
+                        >
+                          {aiProviderBusy === provider.id ? 'Loading...' : 'Load current models'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <label className="block text-[10px] text-slate-400">
+                      Text model
+                      <select
+                        value={draft.model}
+                        onChange={(event) => updateAIProviderDraft(provider.id, 'model', event.target.value)}
+                        className="mt-1 w-full px-2 py-1.5 rounded-lg bg-[#080c14] border border-slate-700 text-[10px] text-white"
+                      >
+                        <option value="">Select a model after loading catalog</option>
+                        {draft.model && !models.some((model) => model.id === draft.model) && (
+                          <option value={draft.model}>{draft.model} (refresh catalog)</option>
+                        )}
+                        {models.map((model) => <option key={model.id} value={model.id}>{model.id}</option>)}
+                      </select>
+                    </label>
+
+                    <label className="block text-[10px] text-slate-400">
+                      Vision model (needed for image analysis)
+                      <select
+                        value={draft.vision_model}
+                        onChange={(event) => updateAIProviderDraft(provider.id, 'vision_model', event.target.value)}
+                        className="mt-1 w-full px-2 py-1.5 rounded-lg bg-[#080c14] border border-slate-700 text-[10px] text-white"
+                      >
+                        <option value="">Not configured</option>
+                        {draft.vision_model && !models.some((model) => model.id === draft.vision_model) && (
+                          <option value={draft.vision_model}>{draft.vision_model} (refresh catalog)</option>
+                        )}
+                        {models.filter((model) => model.supports_vision !== false).map((model) => (
+                          <option key={model.id} value={model.id}>
+                            {model.id}{model.supports_vision === null ? ' (vision capability not reported)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    {provider.id === 'openrouter' && (
+                      <div className="text-[10px] text-emerald-300">Catalog is restricted to models reported as zero-priced.</div>
+                    )}
+                    {provider.id === 'cerebras' && (
+                      <div className="text-[10px] text-amber-300">Check current account eligibility and trial terms before use; they may require a verified payment method.</div>
+                    )}
+
+                    <div className="flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-slate-400">
+                      <span>Today: {provider.usage.requests_today} requests</span>
+                      <span>{provider.usage.tokens_today.toLocaleString()} tokens</span>
+                      <span>Est. cost: {cost == null ? 'not provided' : `$${cost.toFixed(6)}`}</span>
+                    </div>
+                    {latestError && <div className="text-[10px] text-rose-300 break-words">{latestError}</div>}
+
+                    <div className="flex justify-end gap-2 border-t border-slate-800 pt-2">
+                      <button
+                        onClick={() => handleTestAIProvider(provider)}
+                        disabled={!provider.configured || !draft.model || aiProviderBusy === provider.id}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-[10px] font-bold text-white"
+                      >
+                        Test provider
+                      </button>
+                      <button
+                        onClick={() => handleSaveAIProvider(provider)}
+                        disabled={aiProviderBusy === provider.id}
+                        className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-[10px] font-bold text-slate-950"
+                      >
+                        Save settings
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        <div className="border-t border-slate-800 pt-3">
+          <div className="text-xs font-bold text-white mb-2">Recent AI request history (7 days)</div>
+          {aiUsageEvents.length === 0 ? (
+            <div className="text-[10px] text-slate-500">No AI requests recorded yet.</div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-[10px]">
+                <thead className="text-slate-500">
+                  <tr>
+                    <th className="py-1 pr-3">Time</th>
+                    <th className="py-1 pr-3">Provider / model</th>
+                    <th className="py-1 pr-3">Result</th>
+                    <th className="py-1 pr-3">Tokens</th>
+                    <th className="py-1">Est. cost</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {aiUsageEvents.slice(0, 12).map((event, index) => (
+                    <tr key={`${event.created_at}-${index}`} className="border-t border-slate-800/70 text-slate-300">
+                      <td className="py-1.5 pr-3 whitespace-nowrap">{new Date(event.created_at).toLocaleString()}</td>
+                      <td className="py-1.5 pr-3">{event.provider_id} / {event.model}</td>
+                      <td className={`py-1.5 pr-3 ${event.outcome === 'success' ? 'text-emerald-300' : 'text-rose-300'}`}>
+                        {event.outcome}{event.status_code ? ` (${event.status_code})` : ''}
+                      </td>
+                      <td className="py-1.5 pr-3">{event.total_tokens?.toLocaleString() || '—'}</td>
+                      <td className="py-1.5">{event.estimated_cost_usd == null ? '—' : `$${event.estimated_cost_usd.toFixed(6)}`}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
+
       <div className="grid md:grid-cols-2 gap-4">
         {connectors.map((c) => {
+          if (c.id.startsWith('ai_provider_')) return null;
+          if (['openai', 'ollama'].includes(c.id)) return null;
+          if (c.id === 'localhost_api' && c.config?.service_type !== 'tts_localhost') return null;
           const d = drafts[c.id] || { config: c.config || {}, secrets: {} };
           const voices: Array<{ voice_id: string; name: string }> = c.config?.voices_cache || [];
           const models: string[] = c.config?.available_models || [];
@@ -648,100 +924,32 @@ export const ConnectorsView: React.FC = () => {
                   </div>
                 )}
 
-                {c.id === 'localhost_api' && (
+                {c.id === 'localhost_api' && d.config.service_type === 'tts_localhost' && (
                   <div className="space-y-2 pt-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[10.5px] text-emerald-300 font-semibold flex items-center gap-1">
-                        <Server className="w-3.5 h-3.5" />
-                        Use ANY localhost API (LLM, TTS, Vision, n8n, REST)
-                      </span>
-                      <button
-                        type="button"
-                        onClick={handleScanLocalhost}
-                        disabled={busyId === 'localhost_scan'}
-                        className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-[10.5px] font-bold cursor-pointer"
-                      >
-                        {busyId === 'localhost_scan' ? 'Scanning...' : 'Scan Localhost Ports'}
-                      </button>
+                    <div className="text-[10.5px] text-slate-300">
+                      Optional local TTS service only; it is not used for AI text or vision requests.
                     </div>
-
-                    {localhostServices.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {localhostServices.map((svc, idx) => (
-                          <button
-                            key={idx}
-                            type="button"
-                            onClick={() => {
-                              updateDraft(c.id, 'config', 'base_url', svc.base_url);
-                              updateDraft(c.id, 'config', 'service_type', svc.service_type);
-                              updateDraft(c.id, 'config', 'test_path', svc.test_path);
-                            }}
-                            className="px-2 py-0.5 rounded bg-[#0d111a] border border-emerald-500/40 text-[10px] text-emerald-200 hover:bg-emerald-500/15 cursor-pointer"
-                          >
-                            :{svc.port} {svc.label}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
-                    <div className="grid grid-cols-2 gap-2">
-                      <select
-                        value={d.config.service_type || 'llm_openai'}
-                        onChange={(e) => {
-                          const st = e.target.value;
-                          updateDraft(c.id, 'config', 'service_type', st);
-                          updateDraft(c.id, 'config', 'test_path', st === 'tts_localhost' ? '/audio/voices' : '/models');
-                        }}
-                        className="px-2.5 py-1.5 rounded-lg bg-[#0d111a] border border-slate-700 text-xs text-white"
-                      >
-                        <option value="llm_openai">LLM / Vision (OpenAI-Compatible)</option>
-                        <option value="tts_localhost">Localhost TTS (Kokoro / Piper)</option>
-                        <option value="rest_custom">Custom REST / Local Webhook</option>
-                      </select>
-                      <input
-                        placeholder="http://localhost:1234/v1"
-                        value={d.config.base_url || ''}
-                        onChange={(e) => updateDraft(c.id, 'config', 'base_url', e.target.value)}
-                        className="px-2.5 py-1.5 rounded-lg bg-[#0d111a] border border-slate-700 text-xs text-white"
-                      />
-                    </div>
+                    <input
+                      placeholder="TTS service URL"
+                      value={d.config.base_url || ''}
+                      onChange={(e) => updateDraft(c.id, 'config', 'base_url', e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#0d111a] border border-slate-700 text-xs text-white"
+                    />
                     <div className="grid grid-cols-2 gap-2">
                       <input
-                        placeholder={d.config.service_type === 'tts_localhost' ? 'TTS Voice (e.g. af_heart)' : 'Text Model (e.g. auto)'}
-                        value={d.config.service_type === 'tts_localhost' ? (d.config.tts_voice || '') : (d.config.text_model || '')}
-                        onChange={(e) =>
-                          updateDraft(
-                            c.id,
-                            'config',
-                            d.config.service_type === 'tts_localhost' ? 'tts_voice' : 'text_model',
-                            e.target.value
-                          )
-                        }
-                        list={`models-${c.id}`}
+                        placeholder="TTS voice"
+                        value={d.config.tts_voice || ''}
+                        onChange={(e) => updateDraft(c.id, 'config', 'tts_voice', e.target.value)}
                         className="px-2.5 py-1.5 rounded-lg bg-[#0d111a] border border-slate-700 text-xs text-white"
                       />
                       <input
                         type="password"
-                        placeholder={c.secrets_masked?.api_key ? `API Key (${c.secrets_masked.api_key})` : 'Optional API Key / Bearer Token'}
+                        placeholder={c.secrets_masked?.api_key ? `API Key (${c.secrets_masked.api_key})` : 'Optional API key'}
                         value={d.secrets.api_key || ''}
                         onChange={(e) => updateDraft(c.id, 'secrets', 'api_key', e.target.value)}
                         className="px-2.5 py-1.5 rounded-lg bg-[#0d111a] border border-slate-700 text-xs text-white"
                       />
                     </div>
-                    {d.config.service_type !== 'tts_localhost' && (
-                      <input
-                        placeholder="Vision Model (e.g. nemotron-3.5-super-vl or auto)"
-                        value={d.config.vision_model || ''}
-                        onChange={(e) => updateDraft(c.id, 'config', 'vision_model', e.target.value)}
-                        list={`models-${c.id}`}
-                        className="w-full px-2.5 py-1.5 rounded-lg bg-[#0d111a] border border-slate-700 text-xs text-white"
-                      />
-                    )}
-                    <datalist id={`models-${c.id}`}>
-                      {models.map((m) => (
-                        <option key={m} value={m} />
-                      ))}
-                    </datalist>
                   </div>
                 )}
 
@@ -790,24 +998,25 @@ export const ConnectorsView: React.FC = () => {
                               <LogOut className="w-3.5 h-3.5" /> Sign Out
                             </button>
                           </div>
-                          {!c.secrets_configured?.includes('oauth_token_json') && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (c.config?.client_type === 'installed') {
-                                  handleYouTubeLoopbackOAuth();
-                                } else {
-                                  setYtTab('google');
-                                  handleYouTubeOAuth();
-                                }
-                              }}
-                              className="w-full py-1.5 rounded-lg bg-red-600/90 hover:bg-red-500 text-white text-[11px] font-bold cursor-pointer"
-                            >
-                              {busyId === 'youtube_oauth' || busyId === 'youtube_loopback'
-                                ? 'Opening Google Sign-In...'
-                                : 'Grant Upload / Edit / Delete Permission via Google OAuth'}
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (c.config?.client_type === 'installed') {
+                                handleYouTubeLoopbackOAuth();
+                              } else {
+                                setYtTab('google');
+                                handleYouTubeOAuth();
+                              }
+                            }}
+                            className="w-full py-1.5 rounded-lg bg-red-600/90 hover:bg-red-500 text-white text-[11px] font-bold cursor-pointer"
+                          >
+                            {busyId === 'youtube_oauth' || busyId === 'youtube_loopback'
+                              ? 'Opening Google Sign-In...'
+                              : 'Connect / Reconnect Google (YouTube + Drive Library)'}
+                          </button>
+                          <div className="text-[10px] text-slate-400">
+                            Reconnect and approve Drive file access to enable permanent background video storage.
+                          </div>
                         </div>
                       ) : (
                         <form onSubmit={handleYouTubeDirectAuth} className="space-y-2">
@@ -1101,10 +1310,10 @@ export const ConnectorsView: React.FC = () => {
                   onChange={(e) => setNewConn({ ...newConn, kind: e.target.value })}
                   className="px-3 py-2 rounded-xl bg-[#0d111a] border border-slate-700 text-xs text-white"
                 >
-                  <option value="openai_compatible">OpenAI-Compatible LLM / Localhost</option>
-                  <option value="tts_localhost">Localhost TTS Voice Server</option>
+                  <option value="openai_compatible">Custom OpenAI-Compatible API (not used by AI Gateway)</option>
+                  <option value="tts_localhost">Optional Local TTS Voice Server</option>
                   <option value="webhook">Webhook / Notifier</option>
-                  <option value="custom_http">Custom HTTP / Localhost / MCP API</option>
+                  <option value="custom_http">Custom External HTTP / MCP API</option>
                 </select>
                 <input
                   placeholder="Model ID (if LLM)"

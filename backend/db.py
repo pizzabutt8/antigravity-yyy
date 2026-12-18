@@ -145,6 +145,11 @@ def init_db() -> None:
                 title TEXT NOT NULL,
                 file_path TEXT NOT NULL UNIQUE,
                 source_type TEXT NOT NULL DEFAULT 'upload',
+                drive_file_id TEXT DEFAULT '',
+                file_size_bytes INTEGER NOT NULL DEFAULT 0,
+                drive_modified_time TEXT DEFAULT '',
+                drive_md5_checksum TEXT DEFAULT '',
+                drive_web_view_link TEXT DEFAULT '',
                 duration_sec REAL DEFAULT 0.0,
                 width INTEGER DEFAULT 0,
                 height INTEGER DEFAULT 0,
@@ -222,6 +227,25 @@ def init_db() -> None:
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS ai_usage_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                status_code INTEGER,
+                prompt_tokens INTEGER,
+                completion_tokens INTEGER,
+                total_tokens INTEGER,
+                estimated_cost_usd REAL,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                error_code TEXT NOT NULL DEFAULT '',
+                error_message TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'application'
+            );
+            CREATE INDEX IF NOT EXISTS idx_ai_usage_provider_created
+                ON ai_usage_events(provider_id, created_at);
+
             CREATE TABLE IF NOT EXISTS schedule_config (
                 id TEXT PRIMARY KEY,
                 enabled INTEGER NOT NULL DEFAULT 0,
@@ -261,6 +285,17 @@ def _ensure_schema_migrations(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE agent_states ADD COLUMN skill_score INTEGER NOT NULL DEFAULT 88")
     if "hr_note" not in ag_cols:
         conn.execute("ALTER TABLE agent_states ADD COLUMN hr_note TEXT DEFAULT ''")
+    gameplay_cols = {r["name"] for r in conn.execute("PRAGMA table_info(gameplay_assets)").fetchall()}
+    if "drive_file_id" not in gameplay_cols:
+        conn.execute("ALTER TABLE gameplay_assets ADD COLUMN drive_file_id TEXT DEFAULT ''")
+    if "file_size_bytes" not in gameplay_cols:
+        conn.execute("ALTER TABLE gameplay_assets ADD COLUMN file_size_bytes INTEGER NOT NULL DEFAULT 0")
+    if "drive_modified_time" not in gameplay_cols:
+        conn.execute("ALTER TABLE gameplay_assets ADD COLUMN drive_modified_time TEXT DEFAULT ''")
+    if "drive_md5_checksum" not in gameplay_cols:
+        conn.execute("ALTER TABLE gameplay_assets ADD COLUMN drive_md5_checksum TEXT DEFAULT ''")
+    if "drive_web_view_link" not in gameplay_cols:
+        conn.execute("ALTER TABLE gameplay_assets ADD COLUMN drive_web_view_link TEXT DEFAULT ''")
 
     # Ensure new niche 'Minecraft Lores' is added safely into existing active_categories & schedule_config
     now = utc_now()
@@ -398,6 +433,42 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
             json.dumps(["llm", "vision", "scoring"]),
         ),
         (
+            "ai_provider_gemini",
+            "Google Gemini",
+            "ai_llm_vision",
+            "ai_provider",
+            "Gemini API provider for text and image analysis. API keys are encrypted when stored in connector settings.",
+            json.dumps({"enabled": False, "priority": 1, "model": "", "vision_model": ""}),
+            json.dumps(["llm", "vision"]),
+        ),
+        (
+            "ai_provider_groq",
+            "Groq",
+            "ai_llm_vision",
+            "ai_provider",
+            "Groq API provider for text and image analysis. API keys are encrypted when stored in connector settings.",
+            json.dumps({"enabled": False, "priority": 2, "model": "", "vision_model": ""}),
+            json.dumps(["llm", "vision"]),
+        ),
+        (
+            "ai_provider_cerebras",
+            "Cerebras",
+            "ai_llm_vision",
+            "ai_provider",
+            "Cerebras API provider for text and image analysis. API keys are encrypted when stored in connector settings.",
+            json.dumps({"enabled": False, "priority": 3, "model": "", "vision_model": ""}),
+            json.dumps(["llm", "vision"]),
+        ),
+        (
+            "ai_provider_openrouter",
+            "OpenRouter",
+            "ai_llm_vision",
+            "ai_provider",
+            "OpenRouter API provider. The model catalog is limited to zero-priced text models.",
+            json.dumps({"enabled": False, "priority": 4, "model": "", "vision_model": ""}),
+            json.dumps(["llm", "vision"]),
+        ),
+        (
             "ollama",
             "Ollama Local Models",
             "ai_llm_vision",
@@ -416,7 +487,6 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
             json.dumps(["channel_scrape", "transcripts", "trends"]),
         ),
     ]
-    conn.execute("DELETE FROM connectors WHERE id = 'gemini'")
     for cid, name, cat, kind, desc, cfg, caps in default_connectors:
         status = "connected" if kind == "builtin" else "disconnected"
         conn.execute(

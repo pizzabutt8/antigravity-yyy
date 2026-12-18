@@ -67,22 +67,27 @@ def register_gameplay_video(video_path: Path, title: str = "", source_type: str 
     )
     now = utc_now()
     with get_conn() as conn:
+        inactive_count = conn.execute(
+            "SELECT COUNT(*) FROM gameplay_assets WHERE is_active=0"
+        ).fetchone()[0]
         conn.execute(
             """
             INSERT OR REPLACE INTO gameplay_assets
-            (id, title, file_path, source_type, duration_sec, width, height, fps, thumb_path, is_active, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+            (id, title, file_path, source_type, file_size_bytes, duration_sec, width, height, fps, thumb_path, is_active, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 gid,
                 title or video_path.stem,
                 str(video_path),
                 source_type,
+                video_path.stat().st_size,
                 info["duration_sec"],
                 info["width"],
                 info["height"],
                 info["fps"],
                 str(thumb) if thumb.exists() else "",
+                0 if inactive_count else 1,
                 now,
             ),
         )
@@ -156,7 +161,7 @@ def _pick_gameplay_asset() -> dict[str, Any] | None:
         rows = [
             dict(r)
             for r in conn.execute("SELECT * FROM gameplay_assets WHERE is_active = 1").fetchall()
-            if Path(r["file_path"]).exists()
+            if r.get("source_type") == "google_drive" or Path(r["file_path"]).exists()
         ]
     if not rows:
         return None
@@ -177,7 +182,12 @@ async def compose_parkour_short(
 
     gp = _pick_gameplay_asset()
     if gp:
-        gp_path = Path(gp["file_path"])
+        if gp.get("source_type") == "google_drive":
+            from backend.services.google_drive import download_gameplay_video
+
+            gp_path = await asyncio.to_thread(download_gameplay_video, gp)
+        else:
+            gp_path = Path(gp["file_path"])
         gp_dur = float(gp.get("duration_sec") or 0.0)
         gameplay_id = gp["id"]
     else:

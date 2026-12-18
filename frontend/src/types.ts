@@ -166,11 +166,15 @@ export interface GameplayAsset {
   title: string;
   file_path: string;
   source_type: string;
+  drive_file_id?: string;
+  file_size_bytes?: number;
+  drive_web_view_link?: string;
   duration_sec: number;
   width: number;
   height: number;
   fps: number;
   is_active: number;
+  created_at?: string;
 }
 
 export interface ConnectorItem {

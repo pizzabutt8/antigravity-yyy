@@ -60,6 +60,24 @@ from backend.services.image_indexer import (
     scan_folder_into_pack,
 )
 from backend.services.image_scout import scout_images_for_script, scout_minecraft_words
+from backend.services.ai_gateway import (
+    get_provider_settings,
+    get_usage_history,
+    list_provider_models,
+    test_provider,
+    update_provider,
+)
+from backend.services.google_drive import (
+    complete_upload,
+    create_upload_session,
+    delete_gameplay_asset,
+    drive_status,
+    list_drive_gameplay_assets,
+    rename_gameplay_asset,
+    set_selected_gameplay,
+    stream_gameplay_video,
+    upload_session_status,
+)
 from backend.services.llm_router import active_model_summary
 from backend.services.pipeline_runner import (
     cancel_all_tasks,
@@ -461,10 +479,88 @@ async def api_gameplay_thumb(gameplay_id: str):
     return FileResponse(row["thumb_path"], media_type="image/jpeg")
 
 
+@app.get("/api/media/gameplay/{gameplay_id}/video")
+async def api_gameplay_video(gameplay_id: str, request: Request):
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM gameplay_assets WHERE id=?", (gameplay_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Gameplay video not found")
+    if row["source_type"] == "google_drive":
+        try:
+            return await stream_gameplay_video(row["drive_file_id"], request.headers.get("range"))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+    if not Path(row["file_path"]).exists():
+        raise HTTPException(status_code=404, detail="Gameplay video file not found")
+    return FileResponse(row["file_path"], media_type="video/mp4")
+
+
 # --- Connectors Hub (ChatGPT-Style) ---
 @app.get("/api/connectors")
 async def api_list_connectors():
     return {"connectors": list_connectors(), "templates": CONNECTOR_TEMPLATES}
+
+
+@app.get("/api/ai/providers")
+async def api_ai_providers():
+    try:
+        return get_provider_settings()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/ai/providers/{provider_id}/models")
+async def api_ai_provider_models(provider_id: str):
+    try:
+        return {"models": await list_provider_models(provider_id, refresh=True)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+class AIProviderUpdateReq(BaseModel):
+    enabled: bool
+    priority: int
+    model: str = ""
+    vision_model: str = ""
+    api_key: str | None = None
+
+
+@app.put("/api/ai/providers/{provider_id}")
+async def api_ai_provider_update(provider_id: str, body: AIProviderUpdateReq):
+    try:
+        provider = update_provider(
+            provider_id,
+            enabled=body.enabled,
+            priority=body.priority,
+            model=body.model,
+            vision_model=body.vision_model,
+            api_key=body.api_key,
+        )
+        return {"provider": provider}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/ai/providers/{provider_id}/test")
+async def api_ai_provider_test(provider_id: str):
+    try:
+        return await test_provider(provider_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.get("/api/ai/usage")
+async def api_ai_usage(days: int = Query(default=7, ge=1, le=90)):
+    try:
+        return get_usage_history(days)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.post("/api/connectors/autodetect")
@@ -854,7 +950,13 @@ async def api_analyze_images(body: AnalyzePackReq):
 # --- Parkour Gameplay Assets ---
 @app.get("/api/gameplay")
 async def api_list_gameplay():
-    return {"items": list_gameplay_assets()}
+    status = await asyncio.to_thread(drive_status)
+    if status["connected"]:
+        try:
+            await asyncio.to_thread(list_drive_gameplay_assets)
+        except Exception as exc:
+            status = {"connected": False, "error": str(exc)}
+    return {"items": list_gameplay_assets(), "drive_status": status}
 
 
 @app.post("/api/gameplay/upload")
@@ -867,6 +969,45 @@ async def api_upload_gameplay(file: UploadFile = File(...), title: str = Form(""
     return await asyncio.to_thread(register_gameplay_video, dest, title or Path(fname).stem, "upload")
 
 
+class GameplayUploadSessionReq(BaseModel):
+    name: str
+    size: int
+    mime_type: str = "application/octet-stream"
+
+
+@app.post("/api/gameplay/upload-session")
+async def api_gameplay_upload_session(body: GameplayUploadSessionReq):
+    try:
+        return await asyncio.to_thread(create_upload_session, body.name, body.size, body.mime_type)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+class GameplayUploadCompleteReq(BaseModel):
+    file_id: str
+
+
+class GameplayUploadStatusReq(BaseModel):
+    upload_url: str
+    size: int
+
+
+@app.post("/api/gameplay/upload-status")
+async def api_gameplay_upload_status(body: GameplayUploadStatusReq):
+    try:
+        return await asyncio.to_thread(upload_session_status, body.upload_url, body.size)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/gameplay/upload-complete")
+async def api_gameplay_upload_complete(body: GameplayUploadCompleteReq):
+    try:
+        return await asyncio.to_thread(complete_upload, body.file_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.post("/api/gameplay/link-folder")
 async def api_link_gameplay_folder(body: FolderLinkReq):
     try:
@@ -876,10 +1017,37 @@ async def api_link_gameplay_folder(body: FolderLinkReq):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+class GameplayRenameReq(BaseModel):
+    title: str
+
+
+@app.patch("/api/gameplay/{gameplay_id}")
+async def api_rename_gameplay(gameplay_id: str, body: GameplayRenameReq):
+    try:
+        return await asyncio.to_thread(rename_gameplay_asset, gameplay_id, body.title)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+class GameplaySelectReq(BaseModel):
+    gameplay_id: str | None = None
+
+
+@app.post("/api/gameplay/select")
+async def api_select_gameplay(body: GameplaySelectReq):
+    try:
+        await asyncio.to_thread(set_selected_gameplay, body.gameplay_id)
+        return {"ok": True, "gameplay_id": body.gameplay_id}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.delete("/api/gameplay/{gameplay_id}")
 async def api_delete_gameplay(gameplay_id: str):
-    with get_conn() as conn:
-        conn.execute("DELETE FROM gameplay_assets WHERE id = ?", (gameplay_id,))
+    try:
+        await asyncio.to_thread(delete_gameplay_asset, gameplay_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return {"ok": True}
 
 

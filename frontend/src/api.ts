@@ -74,6 +74,23 @@ export const api = {
 
   // Connectors
   getConnectors: () => req<{ connectors: any[]; templates: any[] }>('/api/connectors'),
+  getAIProviders: () => req<{ providers: any[] }>('/api/ai/providers'),
+  getAIProviderModels: (providerId: string) =>
+    req<{ models: Array<{ id: string; supports_vision: boolean | null; pricing: { prompt: number; completion: number } | null }> }>(
+      `/api/ai/providers/${providerId}/models`
+    ),
+  updateAIProvider: (providerId: string, payload: Record<string, any>) =>
+    req<{ provider: any }>(`/api/ai/providers/${providerId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  testAIProvider: (providerId: string) =>
+    req<{ ok: boolean; provider: string; model: string; response: string }>(
+      `/api/ai/providers/${providerId}/test`,
+      { method: 'POST' }
+    ),
+  getAIUsage: (days = 7) => req<{ days: number; events: any[] }>(`/api/ai/usage?days=${days}`),
   autoDetect: () => req<any>('/api/connectors/autodetect', { method: 'POST' }),
   saveConnector: (id: string, config?: Record<string, any>, secrets?: Record<string, string>) =>
     req(`/api/connectors/${id}/save`, {
@@ -181,9 +198,39 @@ export const api = {
     }),
 
   // Gameplay
-  getGameplay: () => req<{ items: any[] }>('/api/gameplay'),
+  getGameplay: () => req<{ items: any[]; drive_status: { connected: boolean; error?: string } }>('/api/gameplay'),
   uploadGameplay: (formData: FormData) =>
     req('/api/gameplay/upload', { method: 'POST', body: formData }),
+  createGameplayUploadSession: (payload: { name: string; size: number; mime_type: string }) =>
+    req<{ duplicate: boolean; upload_url?: string; existing?: any }>('/api/gameplay/upload-session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  getGameplayUploadStatus: (upload_url: string, size: number) =>
+    req<{ status: number; offset: number; file_id?: string }>('/api/gameplay/upload-status', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ upload_url, size }),
+    }),
+  completeGameplayUpload: (file_id: string) =>
+    req<any>('/api/gameplay/upload-complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ file_id }),
+    }),
+  renameGameplay: (id: string, title: string) =>
+    req<any>(`/api/gameplay/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title }),
+    }),
+  selectGameplay: (gameplay_id: string | null) =>
+    req<{ ok: boolean; gameplay_id: string | null }>('/api/gameplay/select', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ gameplay_id }),
+    }),
   linkGameplayFolder: (folder_path: string) =>
     req<{ added: number; items: any[] }>('/api/gameplay/link-folder', {
       method: 'POST',

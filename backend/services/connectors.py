@@ -20,24 +20,6 @@ _CONNECTOR_STORE_TABLE = "studio_connectors"
 
 CONNECTOR_TEMPLATES = [
     {
-        "template_id": "openrouter",
-        "name": "OpenRouter AI",
-        "category": "ai_llm_vision",
-        "kind": "openai_compatible",
-        "description": "Access Claude, Llama, Qwen & GPT models through one API key.",
-        "default_config": {"base_url": "https://openrouter.ai/api/v1", "text_model": "qwen/qwen-2.5-72b-instruct", "vision_model": "openai/gpt-4o-mini"},
-        "capabilities": ["llm", "vision"],
-    },
-    {
-        "template_id": "groq",
-        "name": "Groq Ultra-Fast AI",
-        "category": "ai_llm_vision",
-        "kind": "openai_compatible",
-        "description": "Ultra-low latency LLM & Vision inference.",
-        "default_config": {"base_url": "https://api.groq.com/openai/v1", "text_model": "llama-3.3-70b-versatile", "vision_model": "meta-llama/llama-4-scout-17b-16e-instruct"},
-        "capabilities": ["llm", "vision"],
-    },
-    {
         "template_id": "discord_webhook",
         "name": "Discord Studio Notifier",
         "category": "notification",
@@ -63,15 +45,6 @@ CONNECTOR_TEMPLATES = [
         "description": "Connect any external REST API, OpenAI-compatible server, n8n/Make workflow, or custom endpoint.",
         "default_config": {"base_url": "", "test_path": "/", "auth_header": "Authorization", "auth_prefix": "Bearer "},
         "capabilities": ["custom"],
-    },
-    {
-        "template_id": "localhost_lmstudio",
-        "name": "Localhost LLM (LM Studio / LocalAI / vLLM)",
-        "category": "ai_llm_vision",
-        "kind": "openai_compatible",
-        "description": "Connect any OpenAI-compatible AI model running locally on http://localhost:<PORT>/v1 (no API key needed).",
-        "default_config": {"base_url": "http://localhost:1234/v1", "text_model": "", "vision_model": ""},
-        "capabilities": ["llm", "vision", "localhost"],
     },
     {
         "template_id": "localhost_tts",
@@ -207,6 +180,31 @@ def initialize_connector_store() -> None:
     rows = _supabase_request("GET", params={"select": "*"})
     if rows:
         _validate_remote_secrets(rows, key)
+        remote_ids = {row["id"] for row in rows}
+        provider_ids = (
+            "ai_provider_gemini",
+            "ai_provider_groq",
+            "ai_provider_cerebras",
+            "ai_provider_openrouter",
+        )
+        missing_ids = [connector_id for connector_id in provider_ids if connector_id not in remote_ids]
+        if missing_ids:
+            placeholders = ",".join("?" for _ in missing_ids)
+            with get_conn() as conn:
+                local_rows = [
+                    dict(row)
+                    for row in conn.execute(
+                        f"SELECT * FROM connectors WHERE id IN ({placeholders})", missing_ids
+                    ).fetchall()
+                ]
+            migrated_rows = [_reencrypt_local_secrets(row, key) for row in local_rows]
+            if migrated_rows:
+                _supabase_request(
+                    "POST",
+                    params={"on_conflict": "id"},
+                    payload=migrated_rows,
+                    prefer="resolution=merge-duplicates,return=minimal",
+                )
         return
 
     with get_conn() as conn:
