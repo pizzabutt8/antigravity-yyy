@@ -24,9 +24,12 @@ from backend.services.ai_gateway import (
     _CONNECTOR_CACHE,
     _MODEL_CACHE,
     _PROVIDER_COOLDOWN_UNTIL,
+    _call_provider,
+    _provider_candidates,
 )
 from backend.services.connectors import add_custom_connector, get_connector_with_secrets
 from backend.services.google_drive import _metadata_to_asset, create_upload_session, upload_session_status
+from backend.services.llm_router import _pick_ai_connector
 
 
 class MultiProviderAIGatewayTests(unittest.IsolatedAsyncioTestCase):
@@ -73,6 +76,79 @@ class MultiProviderAIGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(groq["enabled"])
         self.assertEqual(groq["model"], "legacy-current-model")
         self.assertEqual(migrated["_secrets"]["api_key"], "test-key-not-for-logging")
+
+    def test_openai_compatible_connector_is_available_to_the_gateway(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(db, "DB_PATH", Path(tmp) / "studio.sqlite"), patch.dict(
+                os.environ, {}, clear=True
+            ), patch("backend.services.connectors.log_activity"):
+                db.init_db()
+                connector = add_custom_connector(
+                    name="OmniRoute",
+                    category="ai",
+                    kind="openai_compatible",
+                    description="Hosted OpenAI-compatible gateway",
+                    config={
+                        "base_url": "https://gateway.example/v1",
+                        "text_model": "provider/current-model",
+                    },
+                    secrets={"api_key": "test-key-not-for-logging"},
+                )
+
+                candidates = _provider_candidates(require_vision=False)
+                settings = get_provider_settings()
+                picked = _pick_ai_connector()
+                request_url, _ = _provider_payload(
+                    connector["id"], "provider/current-model", "hello", "", 0.2
+                )
+
+        candidate = next(item for item in candidates if item["id"] == connector["id"])
+        provider = next(item for item in settings["providers"] if item["id"] == connector["id"])
+        self.assertEqual(picked["id"], connector["id"])
+        self.assertEqual(candidate["model"], "provider/current-model")
+        self.assertEqual(request_url, "https://gateway.example/v1/chat/completions")
+        self.assertTrue(provider["enabled"])
+        self.assertTrue(provider["configured"])
+        self.assertNotIn("test-key-not-for-logging", json.dumps(settings))
+
+    async def test_openai_compatible_response_is_parsed_after_http_response(self):
+        response = httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "OK"}}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+            },
+            request=httpx.Request("POST", "https://provider.test/v1/chat/completions"),
+        )
+
+        class StubClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            async def post(self, url, headers, json):
+                self.url = url
+                return response
+
+        with patch(
+            "backend.services.ai_gateway.list_provider_models",
+            return_value=[{"id": "current-model", "supports_vision": None}],
+        ), patch(
+            "backend.services.ai_gateway.httpx.AsyncClient", return_value=StubClient()
+        ), patch("backend.services.ai_gateway._record_usage"):
+            result = await _call_provider(
+                {
+                    "id": "groq",
+                    "name": "Groq",
+                    "model": "current-model",
+                    "api_key": "test-key",
+                },
+                "prompt",
+            )
+
+        self.assertEqual(result, "OK")
 
     def test_openrouter_catalog_only_returns_zero_priced_free_text_models(self):
         free_vision_model = {

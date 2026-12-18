@@ -3,11 +3,12 @@
 ## Multi-provider AI gateway
 
 The backend supports Google Gemini, Groq, Cerebras, and OpenRouter through
-their official APIs. All provider calls and keys remain server-side. The
+their official APIs. It also supports saved HTTPS OpenAI-compatible connectors,
+including OmniRoute. All provider calls and keys remain server-side. The
 Connectors view stores dashboard-entered keys using the existing encrypted
-connector storage. For durable configuration on Render, add keys as backend
-Environment Variables; do not use `VITE_` variables or put keys in frontend
-settings.
+connector storage. For durable configuration on Render, add official provider
+keys as backend Environment Variables; do not use `VITE_` variables or put keys
+in frontend settings.
 
 Set one or more of these in Render → your web service → Environment:
 
@@ -25,6 +26,14 @@ After redeploying, open **Connectors → Multi-provider AI Gateway**:
 3. Choose a text model. Choose a vision model for any provider that should handle image analysis. If a provider does not publish modality information, confirm that model's image support with the provider before selecting it.
 4. Set priority `1` for the preferred provider and higher values for fallbacks. Save settings, then click **Test provider**.
 5. Requests use the selected model for each provider in priority order. A fallback is attempted only for throttling/quota, temporary server errors, or timeouts. Authentication and request/model errors are surfaced without retrying that provider or silently changing its model.
+
+To use OmniRoute (or another OpenAI-compatible gateway), add it in **Connectors**
+as **Custom OpenAI-Compatible API**, provide its HTTPS `/v1` base URL and API
+key, then save and test the connection. It appears in **Multi-provider AI
+Gateway**; load its current model catalog, choose a model, and save its
+priority. The connector key is stored using the existing encrypted connector
+storage. OmniRoute may route to paid models; check the selected model's costs
+and limits with the relevant provider.
 
 Provider keys set in Render take precedence over keys saved in the dashboard.
 The API never returns key values. Dashboard key storage uses the existing

@@ -202,6 +202,7 @@ export const ConnectorsView: React.FC = () => {
       const res = await api.testConnector(id);
       setToast(res.ok ? `✅ ${id} connected and verified!` : `⚠️ ${id}: ${res.error}`);
       await load();
+      await refreshAIProviders();
     } catch (err: any) {
       setToast(`❌ ${err.message}`);
     } finally {
@@ -404,6 +405,7 @@ export const ConnectorsView: React.FC = () => {
     setNewConn({ name: '', category: 'custom', kind: 'custom_http', description: '', base_url: '', api_key: '', webhook_url: '', text_model: '' });
     setToast('✅ New connector added! Test it below.');
     await load();
+    await refreshAIProviders();
   };
 
   return (
@@ -440,7 +442,8 @@ export const ConnectorsView: React.FC = () => {
           <div className="text-sm font-extrabold text-white">Multi-provider AI Gateway</div>
           <p className="text-[11px] text-slate-400 mt-1">
             Requests stay on the backend. Providers are tried in priority order only for rate limits, quota errors,
-            temporary server failures, or timeouts. Free tiers have changing limits and are not unlimited.
+            temporary server failures, or timeouts. Saved OpenAI-compatible connectors (including OmniRoute) also appear
+            here. Free tiers have changing limits and are not unlimited.
           </p>
           <div className="flex flex-wrap gap-3 mt-2 text-[10px]">
             <a className="text-sky-300 hover:underline" href="https://aistudio.google.com/app/apikey" target="_blank" rel="noreferrer">Gemini API key</a>
@@ -511,7 +514,9 @@ export const ConnectorsView: React.FC = () => {
                           onChange={(event) => updateAIProviderDraft(provider.id, 'priority', Number(event.target.value))}
                           className="mt-1 w-full px-2 py-1.5 rounded-lg bg-[#080c14] border border-slate-700 text-xs text-white"
                         >
-                          {[1, 2, 3, 4].map((priority) => <option key={priority} value={priority}>{priority}</option>)}
+                          {Array.from({ length: Math.max(4, aiProviders.length) }, (_, index) => index + 1).map((priority) => (
+                            <option key={priority} value={priority}>{priority}</option>
+                          ))}
                         </select>
                       </label>
                       <div className="flex items-end">
@@ -1317,7 +1322,7 @@ export const ConnectorsView: React.FC = () => {
                   onChange={(e) => setNewConn({ ...newConn, kind: e.target.value })}
                   className="px-3 py-2 rounded-xl bg-[#0d111a] border border-slate-700 text-xs text-white"
                 >
-                  <option value="openai_compatible">Custom OpenAI-Compatible API (not used by AI Gateway)</option>
+                  <option value="openai_compatible">Custom OpenAI-Compatible API (also available to AI Gateway)</option>
                   <option value="tts_localhost">Optional Local TTS Voice Server</option>
                   <option value="webhook">Webhook / Notifier</option>
                   <option value="custom_http">Custom External HTTP / MCP API</option>

@@ -7,7 +7,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -58,6 +58,12 @@ _CONNECTOR_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _CONNECTOR_CACHE_SECONDS = 15
 
 
+def invalidate_provider_cache(provider_id: str) -> None:
+    _CONNECTOR_CACHE.pop(provider_id, None)
+    _MODEL_CACHE.pop(provider_id, None)
+    _PROVIDER_COOLDOWN_UNTIL.pop(provider_id, None)
+
+
 class ProviderRequestError(RuntimeError):
     def __init__(
         self,
@@ -80,7 +86,14 @@ class ProviderRequestError(RuntimeError):
 def _connector(provider_id: str) -> dict[str, Any] | None:
     definition = PROVIDERS.get(provider_id)
     if not definition:
-        raise ValueError(f"Unknown AI provider: {provider_id}")
+        cached = _CONNECTOR_CACHE.get(provider_id)
+        if cached and time.monotonic() - cached[0] < _CONNECTOR_CACHE_SECONDS:
+            return cached[1]
+        connector = get_connector_with_secrets(provider_id)
+        if not connector or connector.get("kind") != "openai_compatible":
+            raise ValueError(f"Unknown AI provider: {provider_id}")
+        _CONNECTOR_CACHE[provider_id] = (time.monotonic(), connector)
+        return connector
     cached = _CONNECTOR_CACHE.get(provider_id)
     if cached and time.monotonic() - cached[0] < _CONNECTOR_CACHE_SECONDS:
         return cached[1]
@@ -124,27 +137,89 @@ def _connector(provider_id: str) -> dict[str, Any] | None:
     return connector
 
 
+def _valid_compatible_base_url(value: Any) -> bool:
+    try:
+        parsed = urlsplit(str(value or "").strip())
+        return (
+            parsed.scheme == "https"
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.password is None
+            and not parsed.query
+            and not parsed.fragment
+            and parsed.hostname.lower() not in {"localhost", "127.0.0.1", "::1"}
+        )
+    except ValueError:
+        return False
+
+
+def _dynamic_provider_ids() -> list[str]:
+    static_connector_ids = {item["connector_id"] for item in PROVIDERS.values()}
+    static_base_urls = {item["base_url"].rstrip("/").lower() for item in PROVIDERS.values()}
+    return [
+        str(item["id"])
+        for item in list_connectors()
+        if item.get("kind") == "openai_compatible"
+        and item.get("id") not in static_connector_ids
+        and _valid_compatible_base_url((item.get("config") or {}).get("base_url"))
+        and str((item.get("config") or {}).get("base_url", "")).strip().rstrip("/").lower()
+        not in static_base_urls
+    ]
+
+
+def _provider_ids() -> list[str]:
+    return [*PROVIDERS, *_dynamic_provider_ids()]
+
+
+def _provider_definition(
+    provider_id: str, connector: dict[str, Any] | None = None
+) -> dict[str, str]:
+    definition = PROVIDERS.get(provider_id)
+    if definition:
+        return definition
+    connector = connector or _connector(provider_id)
+    config = (connector or {}).get("config") or {}
+    base_url = str(config.get("base_url", "")).strip().rstrip("/")
+    if not connector or connector.get("kind") != "openai_compatible" or not _valid_compatible_base_url(base_url):
+        raise ValueError(f"{(connector or {}).get('name', provider_id)} needs a valid HTTPS OpenAI-compatible base URL.")
+    return {
+        "name": str(connector.get("name") or provider_id),
+        "connector_id": provider_id,
+        "key_env": "OPENAI_API_KEY" if provider_id == "openai" else "",
+        "base_url": base_url,
+        "kind": "openai",
+    }
+
+
 def _provider_config(
     provider_id: str, connector: dict[str, Any] | None = None
 ) -> tuple[dict[str, Any], str, str]:
-    definition = PROVIDERS.get(provider_id)
-    if not definition:
-        raise ValueError(f"Unknown AI provider: {provider_id}")
     if connector is None:
         connector = _connector(provider_id)
+    definition = _provider_definition(provider_id, connector)
     config = (connector or {}).get("config", {})
     secrets = (connector or {}).get("_secrets", {})
     env_key = os.getenv(definition["key_env"], "").strip()
     stored_key = str(secrets.get("api_key", "")).strip()
     key = env_key or stored_key
     key_source = "environment" if env_key else "encrypted_storage" if stored_key else ""
+    if provider_id not in PROVIDERS:
+        config = {
+            **config,
+            "enabled": config.get(
+                "ai_gateway_enabled", bool(key) and bool((connector or {}).get("is_custom"))
+            ),
+            "priority": config.get("ai_gateway_priority", len(PROVIDERS) + 1),
+            "model": config.get("text_model", ""),
+            "vision_model": config.get("vision_model", ""),
+        }
     return config, key, key_source
 
 
 def _safe_provider_error(provider_id: str, response: httpx.Response, api_key: str = "") -> ProviderRequestError:
     status = response.status_code
     error_code = ""
-    message = f"{PROVIDERS[provider_id]['name']} returned HTTP {status}."
+    message = f"{_provider_definition(provider_id)['name']} returned HTTP {status}."
     try:
         body = response.json()
         err = body.get("error", body) if isinstance(body, dict) else {}
@@ -218,7 +293,7 @@ def _wrap_transport_error(provider_id: str, exc: Exception) -> ProviderRequestEr
             _PROVIDER_COOLDOWN_UNTIL[provider_id] = time.monotonic() + cooldown
     return ProviderRequestError(
         provider_id,
-        f"{PROVIDERS[provider_id]['name']} request failed: {type(exc).__name__}.",
+        f"{_provider_definition(provider_id)['name']} request failed: {type(exc).__name__}.",
         retryable=retryable,
     )
 
@@ -262,6 +337,11 @@ def _catalog_model(provider_id: str, raw: dict[str, Any]) -> dict[str, Any] | No
         supports_vision = "image" in inputs
         if not model_id.endswith(":free") or price is None or price["prompt"] != 0 or price["completion"] != 0:
             return None
+    elif provider_id not in PROVIDERS:
+        architecture = raw.get("architecture") or {}
+        inputs = architecture.get("input_modalities") or raw.get("input_modalities") or []
+        if inputs:
+            supports_vision = "image" in inputs
     return {
         "id": model_id,
         "supports_vision": supports_vision,
@@ -270,7 +350,7 @@ def _catalog_model(provider_id: str, raw: dict[str, Any]) -> dict[str, Any] | No
 
 
 async def _fetch_models(provider_id: str, api_key: str) -> list[dict[str, Any]]:
-    definition = PROVIDERS[provider_id]
+    definition = _provider_definition(provider_id)
     headers = {"Authorization": f"Bearer {api_key}"} if definition["kind"] == "openai" else {
         "x-goog-api-key": api_key
     }
@@ -297,11 +377,11 @@ async def _fetch_models(provider_id: str, api_key: str) -> list[dict[str, Any]]:
 
 
 async def list_provider_models(provider_id: str, *, refresh: bool = False) -> list[dict[str, Any]]:
-    if provider_id not in PROVIDERS:
+    if provider_id not in _provider_ids():
         raise ValueError(f"Unknown AI provider: {provider_id}")
     _, api_key, _ = _provider_config(provider_id)
     if not api_key:
-        raise ValueError(f"Add an API key for {PROVIDERS[provider_id]['name']} first.")
+        raise ValueError(f"Add an API key for {_provider_definition(provider_id)['name']} first.")
     cached = _MODEL_CACHE.get(provider_id)
     if not refresh and cached and time.monotonic() - cached[0] < _MODEL_CACHE_SECONDS:
         return [dict(model) for model in cached[1]]
@@ -389,9 +469,10 @@ def _record_usage(
 
 def _provider_candidates(require_vision: bool) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = []
-    for provider_id in PROVIDERS:
-        definition = PROVIDERS[provider_id]
+    provider_ids = _provider_ids()
+    for provider_index, provider_id in enumerate(provider_ids):
         connector = _connector(provider_id)
+        definition = _provider_definition(provider_id, connector)
         config, api_key, key_source = _provider_config(provider_id, connector)
         if not config.get("enabled", False) or not api_key:
             continue
@@ -409,9 +490,10 @@ def _provider_candidates(require_vision: bool) -> list[dict[str, Any]]:
                 "key_source": key_source,
                 "model": model_id,
                 "priority": int(config.get("priority", 99)),
+                "provider_index": provider_index,
             }
         )
-    return sorted(candidates, key=lambda item: (item["priority"], list(PROVIDERS).index(item["id"])))
+    return sorted(candidates, key=lambda item: (item["priority"], item["provider_index"]))
 
 
 def available_provider_configs(require_vision: bool = False) -> list[dict[str, Any]]:
@@ -435,7 +517,7 @@ def _provider_payload(
     images: list[tuple[str, str]] | None = None,
     test: bool = False,
 ) -> tuple[str, dict[str, Any]]:
-    definition = PROVIDERS[provider_id]
+    definition = _provider_definition(provider_id)
     if definition["kind"] == "gemini":
         parts: list[dict[str, Any]] = [{"text": prompt}]
         for mime, encoded in images or []:
@@ -485,7 +567,7 @@ def _response_text(provider_id: str, payload: dict[str, Any]) -> str:
         return "".join(str(part.get("text", "")) for part in parts if isinstance(part, dict))
     choices = payload.get("choices") or []
     if not choices:
-        raise ProviderRequestError(provider_id, f"{PROVIDERS[provider_id]['name']} returned no completion.")
+        raise ProviderRequestError(provider_id, f"{_provider_definition(provider_id)['name']} returned no completion.")
     content = (choices[0].get("message") or {}).get("content", "")
     if isinstance(content, list):
         return "".join(str(item.get("text", "")) for item in content if isinstance(item, dict))
@@ -517,7 +599,7 @@ async def _call_provider(
             f"Selected model '{model_id}' does not advertise image input support.",
         )
 
-    definition = PROVIDERS[provider_id]
+    definition = _provider_definition(provider_id)
     url, body = _provider_payload(
         provider_id,
         model_id,
@@ -545,18 +627,6 @@ async def _call_provider(
             error_code=type(exc).__name__, error_message=str(error), source=source,
         )
         raise error from exc
-    try:
-        text = _response_text(provider_id, payload)
-    except ProviderRequestError as error:
-        prompt_tokens, completion_tokens, total_tokens = _usage_counts(provider_id, payload)
-        _record_usage(
-            provider_id, model_id, outcome="error", duration_ms=duration_ms,
-            prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
-            total_tokens=total_tokens, status_code=response.status_code,
-            error_code="empty_response", error_message=str(error), source=source,
-        )
-        raise
-
     duration_ms = int((time.monotonic() - start) * 1000)
     if response.is_error:
         error = _safe_provider_error(provider_id, response, candidate["api_key"])
@@ -576,6 +646,18 @@ async def _call_provider(
             error_message=str(error), source=source,
         )
         raise error from exc
+
+    try:
+        text = _response_text(provider_id, payload)
+    except ProviderRequestError as error:
+        prompt_tokens, completion_tokens, total_tokens = _usage_counts(provider_id, payload)
+        _record_usage(
+            provider_id, model_id, outcome="error", duration_ms=duration_ms,
+            prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+            total_tokens=total_tokens, status_code=response.status_code,
+            error_code="empty_response", error_message=str(error), source=source,
+        )
+        raise
 
     prompt_tokens, completion_tokens, total_tokens = _usage_counts(provider_id, payload)
     _record_usage(
@@ -649,20 +731,19 @@ async def generate_vision(
 
 
 async def test_provider(provider_id: str) -> dict[str, Any]:
-    if provider_id not in PROVIDERS:
-        raise ValueError(f"Unknown AI provider: {provider_id}")
+    definition = _provider_definition(provider_id)
     config, api_key, _ = _provider_config(provider_id)
     if not api_key:
-        raise ValueError(f"Add an API key for {PROVIDERS[provider_id]['name']} first.")
+        raise ValueError(f"Add an API key for {definition['name']} first.")
     models = await list_provider_models(provider_id, refresh=True)
     model_id = str(config.get("model", "")).strip()
     if not model_id:
-        raise ValueError(f"Select and save a model for {PROVIDERS[provider_id]['name']} before testing.")
+        raise ValueError(f"Select and save a model for {definition['name']} before testing.")
     if model_id not in {item["id"] for item in models}:
         raise ValueError(f"Selected model '{model_id}' is not currently available to this API key.")
     candidate = {
         "id": provider_id,
-        "name": PROVIDERS[provider_id]["name"],
+        "name": definition["name"],
         "api_key": api_key,
         "model": model_id,
     }
@@ -676,7 +757,7 @@ async def test_provider(provider_id: str) -> dict[str, Any]:
     connector = _connector(provider_id)
     if connector:
         save_connector_credentials(
-            PROVIDERS[provider_id]["connector_id"],
+            definition["connector_id"],
             status="connected",
             last_error="",
             last_tested_at=utc_now(),
@@ -694,28 +775,36 @@ def update_provider(
     vision_model: str,
     api_key: str | None = None,
 ) -> dict[str, Any]:
-    if provider_id not in PROVIDERS:
-        raise ValueError(f"Unknown AI provider: {provider_id}")
-    if priority < 1 or priority > len(PROVIDERS):
-        raise ValueError(f"Priority must be between 1 and {len(PROVIDERS)}.")
-    connector_id = PROVIDERS[provider_id]["connector_id"]
+    definition = _provider_definition(provider_id)
+    max_priority = max(len(PROVIDERS), len(_provider_ids()))
+    if priority < 1 or priority > max_priority:
+        raise ValueError(f"Priority must be between 1 and {max_priority}.")
+    connector_id = definition["connector_id"]
     connector = _connector(provider_id)
     if not connector:
         raise RuntimeError(f"Provider connector storage '{connector_id}' is not initialized.")
-    env_key = os.getenv(PROVIDERS[provider_id]["key_env"], "").strip()
+    env_key = os.getenv(definition["key_env"], "").strip()
     secret_updates: dict[str, str] = {}
     if api_key is not None and api_key.strip():
         if env_key:
-            raise ValueError(f"{PROVIDERS[provider_id]['key_env']} is set on the server and takes precedence.")
+            raise ValueError(f"{definition['key_env']} is set on the server and takes precedence.")
         if len(api_key.strip()) > 4096:
             raise ValueError("API key is too long.")
         secret_updates["api_key"] = api_key.strip()
-    config_updates = {
-        "enabled": bool(enabled),
-        "priority": priority,
-        "model": model.strip(),
-        "vision_model": vision_model.strip(),
-    }
+    if provider_id in PROVIDERS:
+        config_updates = {
+            "enabled": bool(enabled),
+            "priority": priority,
+            "model": model.strip(),
+            "vision_model": vision_model.strip(),
+        }
+    else:
+        config_updates = {
+            "ai_gateway_enabled": bool(enabled),
+            "ai_gateway_priority": priority,
+            "text_model": model.strip(),
+            "vision_model": vision_model.strip(),
+        }
     configured_key = env_key or str((connector.get("_secrets") or {}).get("api_key", "")).strip()
     if api_key is not None and api_key.strip() and not env_key:
         configured_key = api_key.strip()
@@ -726,9 +815,7 @@ def update_provider(
         status="configured" if configured_key else "disconnected",
         last_error="",
     )
-    _CONNECTOR_CACHE.pop(provider_id, None)
-    _MODEL_CACHE.pop(provider_id, None)
-    _PROVIDER_COOLDOWN_UNTIL.pop(provider_id, None)
+    invalidate_provider_cache(provider_id)
     return next(item for item in get_provider_settings()["providers"] if item["id"] == provider_id)
 
 
@@ -760,8 +847,10 @@ def _usage_for_provider(provider_id: str) -> dict[str, Any]:
 
 def get_provider_settings() -> dict[str, Any]:
     providers = []
-    for provider_id, definition in PROVIDERS.items():
+    provider_ids = _provider_ids()
+    for provider_index, provider_id in enumerate(provider_ids):
         connector = _connector(provider_id)
+        definition = _provider_definition(provider_id, connector)
         config, api_key, key_source = _provider_config(provider_id, connector)
         cooldown = max(0, int(_PROVIDER_COOLDOWN_UNTIL.get(provider_id, 0) - time.monotonic()))
         usage = _usage_for_provider(provider_id)
@@ -770,7 +859,7 @@ def get_provider_settings() -> dict[str, Any]:
                 "id": provider_id,
                 "name": definition["name"],
                 "enabled": bool(config.get("enabled", False)),
-                "priority": int(config.get("priority", list(PROVIDERS).index(provider_id) + 1)),
+                "priority": int(config.get("priority", provider_index + 1)),
                 "model": str(config.get("model", "")),
                 "vision_model": str(config.get("vision_model", "")),
                 "configured": bool(api_key),
@@ -781,7 +870,8 @@ def get_provider_settings() -> dict[str, Any]:
                 "usage": usage,
             }
         )
-    providers.sort(key=lambda item: (item["priority"], list(PROVIDERS).index(item["id"])))
+    provider_order = {provider_id: index for index, provider_id in enumerate(provider_ids)}
+    providers.sort(key=lambda item: (item["priority"], provider_order[item["id"]]))
     return {"providers": providers}
 
 

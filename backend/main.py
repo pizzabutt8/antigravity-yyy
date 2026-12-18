@@ -63,6 +63,7 @@ from backend.services.image_scout import scout_images_for_script, scout_minecraf
 from backend.services.ai_gateway import (
     get_provider_settings,
     get_usage_history,
+    invalidate_provider_cache,
     list_provider_models,
     test_provider,
     update_provider,
@@ -583,7 +584,11 @@ class ConnectorUpdateReq(BaseModel):
 @app.post("/api/connectors/{connector_id}/save")
 async def api_save_connector(connector_id: str, body: ConnectorUpdateReq):
     try:
-        return save_connector_credentials(connector_id, config_updates=body.config, secret_updates=body.secrets)
+        connector = save_connector_credentials(
+            connector_id, config_updates=body.config, secret_updates=body.secrets
+        )
+        invalidate_provider_cache(connector_id)
+        return connector
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -591,7 +596,9 @@ async def api_save_connector(connector_id: str, body: ConnectorUpdateReq):
 @app.post("/api/connectors/{connector_id}/test")
 async def api_test_connector(connector_id: str):
     try:
-        return await test_connector(connector_id)
+        result = await test_connector(connector_id)
+        invalidate_provider_cache(connector_id)
+        return result
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
