@@ -12,7 +12,11 @@ from urllib.parse import quote
 import httpx
 
 from backend.db import get_conn, utc_now
-from backend.services.connectors import get_connector_with_secrets, save_connector_credentials
+from backend.services.connectors import (
+    get_connector_with_secrets,
+    list_connectors,
+    save_connector_credentials,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +85,40 @@ def _connector(provider_id: str) -> dict[str, Any] | None:
     if cached and time.monotonic() - cached[0] < _CONNECTOR_CACHE_SECONDS:
         return cached[1]
     connector = get_connector_with_secrets(definition["connector_id"])
+    if (
+        not (connector or {}).get("_secrets", {}).get("api_key")
+        and not os.getenv(definition["key_env"], "").strip()
+    ):
+        expected_url = definition["base_url"].rstrip("/").lower()
+        for legacy in list_connectors():
+            if legacy.get("id") == definition["connector_id"]:
+                continue
+            legacy_config = legacy.get("config") or {}
+            legacy_url = str(legacy_config.get("base_url", "")).strip().rstrip("/").lower()
+            if (
+                legacy.get("kind") != "openai_compatible"
+                or legacy_url != expected_url
+            ):
+                continue
+            legacy_connector = get_connector_with_secrets(str(legacy.get("id", "")))
+            legacy_key = str((legacy_connector or {}).get("_secrets", {}).get("api_key", "")).strip()
+            if not legacy_key:
+                continue
+            current_config = (connector or {}).get("config", {})
+            save_connector_credentials(
+                definition["connector_id"],
+                config_updates={
+                    "enabled": True,
+                    "priority": current_config.get("priority", list(PROVIDERS).index(provider_id) + 1),
+                    "model": current_config.get("model") or legacy_config.get("text_model", ""),
+                    "vision_model": current_config.get("vision_model") or legacy_config.get("vision_model", ""),
+                },
+                secret_updates={"api_key": legacy_key},
+                status="configured",
+                last_error="",
+            )
+            connector = get_connector_with_secrets(definition["connector_id"])
+            break
     if connector:
         _CONNECTOR_CACHE[provider_id] = (time.monotonic(), connector)
     return connector

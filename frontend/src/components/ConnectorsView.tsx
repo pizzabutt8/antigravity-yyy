@@ -455,14 +455,21 @@ export const ConnectorsView: React.FC = () => {
             const models = aiProviderModels[provider.id] || [];
             const latestError = provider.usage.last_request?.error_message || provider.last_error;
             const cost = provider.usage.estimated_cost_today_usd;
+            const readiness = !provider.configured
+              ? 'No key'
+              : !provider.enabled
+                ? 'Key saved'
+                : !provider.model
+                  ? 'Select model'
+                  : 'Ready';
             return (
               <div key={provider.id} className="rounded-xl bg-[#0e1422] border border-slate-800 p-3 space-y-3">
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <div className="flex items-center gap-2">
                       <span className="text-xs font-extrabold text-white">{provider.name}</span>
-                      <span className={`px-1.5 py-0.5 rounded-full text-[9px] font-bold ${provider.configured ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-800 text-slate-400'}`}>
-                        {provider.configured ? (provider.enabled ? 'Ready' : 'Key saved') : 'No key'}
+                      <span className={`px-1.5 py-0.5 rounded-full text-[9px] font-bold ${readiness === 'Ready' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-800 text-slate-400'}`}>
+                        {readiness}
                       </span>
                     </div>
                     {provider.cooldown_seconds > 0 && (

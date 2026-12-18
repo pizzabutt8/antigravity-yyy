@@ -305,7 +305,14 @@ class RunPipelineReq(BaseModel):
 async def api_run_pipeline(body: RunPipelineReq):
     from backend.services.llm_router import _pick_ai_connector
     if not _pick_ai_connector(require_vision=False):
-        raise HTTPException(status_code=400, detail="No AI connector active. Connect your Localhost API in Connectors first.")
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "No AI provider is ready. Open Connectors → Multi-provider AI Gateway, "
+                "enable a provider with a saved API key, load its current model catalog, "
+                "select a text model, and save the settings. If providers are cooling down, retry later."
+            ),
+        )
     t = asyncio.create_task(
         run_full_autonomous_cycle(
             category=body.category,

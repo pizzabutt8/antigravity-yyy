@@ -556,7 +556,11 @@ async def set_auto_continuous_mode(enabled: bool) -> dict[str, Any]:
         return {"ok": True, "auto_continuous_mode": False, **res}
 
     if not _pick_ai_connector(require_vision=False):
-        raise RuntimeError("No AI connector active. Connect your Localhost API in Connectors first.")
+        raise RuntimeError(
+            "No AI provider is ready. Open Connectors → Multi-provider AI Gateway, "
+            "enable a provider with a saved API key, load its current model catalog, "
+            "select a text model, and save the settings. If providers are cooling down, retry later."
+        )
 
     set_setting("auto_continuous_mode", "1")
     if not _CONTINUOUS_TASK or _CONTINUOUS_TASK.done():

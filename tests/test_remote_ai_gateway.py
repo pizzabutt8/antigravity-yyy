@@ -25,6 +25,7 @@ from backend.services.ai_gateway import (
     _MODEL_CACHE,
     _PROVIDER_COOLDOWN_UNTIL,
 )
+from backend.services.connectors import add_custom_connector, get_connector_with_secrets
 from backend.services.google_drive import _metadata_to_asset, create_upload_session, upload_session_status
 
 
@@ -45,6 +46,33 @@ class MultiProviderAIGatewayTests(unittest.IsolatedAsyncioTestCase):
         providers = {item["id"]: item for item in settings["providers"]}
         self.assertEqual(set(providers), set(PROVIDERS))
         self.assertTrue(all(not item["enabled"] and not item["configured"] for item in providers.values()))
+
+    def test_legacy_groq_connector_is_migrated_to_gateway_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(db, "DB_PATH", Path(tmp) / "studio.sqlite"), patch.dict(
+                os.environ, {}, clear=True
+            ), patch("backend.services.connectors.log_activity"):
+                db.init_db()
+                add_custom_connector(
+                    name="Groq",
+                    category="ai",
+                    kind="openai_compatible",
+                    description="Existing Groq connection",
+                    config={
+                        "base_url": "https://api.groq.com/openai/v1/",
+                        "text_model": "legacy-current-model",
+                    },
+                    secrets={"api_key": "test-key-not-for-logging"},
+                )
+
+                settings = get_provider_settings()
+                groq = next(item for item in settings["providers"] if item["id"] == "groq")
+                migrated = get_connector_with_secrets("ai_provider_groq")
+
+        self.assertTrue(groq["configured"])
+        self.assertTrue(groq["enabled"])
+        self.assertEqual(groq["model"], "legacy-current-model")
+        self.assertEqual(migrated["_secrets"]["api_key"], "test-key-not-for-logging")
 
     def test_openrouter_catalog_only_returns_zero_priced_free_text_models(self):
         free_vision_model = {
