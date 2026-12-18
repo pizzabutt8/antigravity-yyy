@@ -439,20 +439,12 @@ export const ConnectorsView: React.FC = () => {
 
       <div className="rounded-2xl bg-[#151b2b] border border-slate-800 p-4 space-y-4">
         <div>
-          <div className="text-sm font-extrabold text-white">Multi-provider AI Gateway</div>
+          <div className="text-sm font-extrabold text-white">OmniRoute AI Gateway</div>
           <p className="text-[11px] text-slate-400 mt-1">
-            Requests stay on the backend. Providers are tried in priority order only for rate limits, quota errors,
-            temporary server failures, or timeouts. Saved OpenAI-compatible connectors (including OmniRoute) also appear
-            here. Free tiers have changing limits and are not unlimited.
+            All text and vision requests route strictly through your OmniRoute gateway (https://omniroute-gateway-t6g8.onrender.com/v1).
           </p>
-          <div className="flex flex-wrap gap-3 mt-2 text-[10px]">
-            <a className="text-sky-300 hover:underline" href="https://aistudio.google.com/app/apikey" target="_blank" rel="noreferrer">Gemini API key</a>
-            <a className="text-sky-300 hover:underline" href="https://console.groq.com/keys" target="_blank" rel="noreferrer">Groq API key</a>
-            <a className="text-sky-300 hover:underline" href="https://cloud.cerebras.ai/platform/" target="_blank" rel="noreferrer">Cerebras API key</a>
-            <a className="text-sky-300 hover:underline" href="https://openrouter.ai/settings/keys" target="_blank" rel="noreferrer">OpenRouter API key</a>
-          </div>
         </div>
-        <div className="grid md:grid-cols-2 gap-3">
+        <div className="grid md:grid-cols-1 gap-3">
           {aiProviders.map((provider) => {
             const draft = aiProviderDrafts[provider.id];
             const models = aiProviderModels[provider.id] || [];

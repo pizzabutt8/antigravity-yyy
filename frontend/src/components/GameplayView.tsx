@@ -203,13 +203,13 @@ export const GameplayView: React.FC = () => {
         <form onSubmit={handleLinkFolder} className="rounded-2xl bg-[#151b2b] border border-slate-800 p-4 space-y-3">
           <div className="text-sm font-bold text-white flex items-center gap-2">
             <FolderOpen className="w-4 h-4 text-amber-400" />
-            Link Local Parkour Videos Folder
+            Link Google Drive or Local Parkour Folder
           </div>
           <div className="flex gap-2">
             <input
               value={folderPath}
               onChange={(e) => setFolderPath(e.target.value)}
-              placeholder="C:\path\to\parkour-clips"
+              placeholder="https://drive.google.com/drive/folders/... or local path"
               className="flex-1 px-3 py-2 rounded-xl bg-[#0d111a] border border-slate-700 text-xs text-white focus:outline-none focus:border-amber-400"
             />
             <button disabled={busy} className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-white cursor-pointer">

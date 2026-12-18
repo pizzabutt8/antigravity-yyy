@@ -73,6 +73,8 @@ from backend.services.google_drive import (
     create_upload_session,
     delete_gameplay_asset,
     drive_status,
+    extract_drive_folder_id,
+    link_drive_folder,
     list_drive_gameplay_assets,
     rename_gameplay_asset,
     set_selected_gameplay,
@@ -990,9 +992,10 @@ class GameplayUploadSessionReq(BaseModel):
 
 
 @app.post("/api/gameplay/upload-session")
-async def api_gameplay_upload_session(body: GameplayUploadSessionReq):
+async def api_gameplay_upload_session(body: GameplayUploadSessionReq, request: Request):
     try:
-        return await asyncio.to_thread(create_upload_session, body.name, body.size, body.mime_type)
+        origin = request.headers.get("origin") or os.getenv("PUBLIC_BASE_URL", "")
+        return await asyncio.to_thread(create_upload_session, body.name, body.size, body.mime_type, origin)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -1025,7 +1028,10 @@ async def api_gameplay_upload_complete(body: GameplayUploadCompleteReq):
 @app.post("/api/gameplay/link-folder")
 async def api_link_gameplay_folder(body: FolderLinkReq):
     try:
-        items = await asyncio.to_thread(scan_gameplay_folder, body.folder_path)
+        if extract_drive_folder_id(body.folder_path):
+            items = await asyncio.to_thread(link_drive_folder, body.folder_path)
+        else:
+            items = await asyncio.to_thread(scan_gameplay_folder, body.folder_path)
         return {"added": len(items), "items": items}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))

@@ -181,12 +181,7 @@ def initialize_connector_store() -> None:
     if rows:
         _validate_remote_secrets(rows, key)
         remote_ids = {row["id"] for row in rows}
-        provider_ids = (
-            "ai_provider_gemini",
-            "ai_provider_groq",
-            "ai_provider_cerebras",
-            "ai_provider_openrouter",
-        )
+        provider_ids = ("ai_provider_omniroute",)
         missing_ids = [connector_id for connector_id in provider_ids if connector_id not in remote_ids]
         if missing_ids:
             placeholders = ",".join("?" for _ in missing_ids)

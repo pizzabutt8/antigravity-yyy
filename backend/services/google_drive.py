@@ -230,7 +230,7 @@ def _cleanup_stale_drive_cache() -> None:
             continue
 
 
-def create_upload_session(name: str, size: int, mime_type: str) -> dict[str, Any]:
+def create_upload_session(name: str, size: int, mime_type: str, origin: str = "") -> dict[str, Any]:
     filename = Path(name).name
     extension = Path(filename).suffix.lower()
     if not filename or extension not in SUPPORTED_VIDEO_EXTS:
@@ -250,15 +250,19 @@ def create_upload_session(name: str, size: int, mime_type: str) -> dict[str, Any
         return {"duplicate": True, "existing": existing}
 
     folder_id = _ensure_folder()
+    req_headers = {
+        **_headers(),
+        "Content-Type": "application/json; charset=UTF-8",
+        "X-Upload-Content-Type": actual_mime,
+        "X-Upload-Content-Length": str(size),
+    }
+    clean_origin = (origin or os.getenv("PUBLIC_BASE_URL", "")).strip().rstrip("/")
+    if clean_origin:
+        req_headers["Origin"] = clean_origin
     with httpx.Client(timeout=httpx.Timeout(30.0, connect=8.0)) as client:
         response = client.post(
             f"{DRIVE_UPLOAD_API}/files",
-            headers={
-                **_headers(),
-                "Content-Type": "application/json; charset=UTF-8",
-                "X-Upload-Content-Type": actual_mime,
-                "X-Upload-Content-Length": str(size),
-            },
+            headers=req_headers,
             params={"uploadType": "resumable", "fields": "id,name,size,mimeType,createdTime,webViewLink"},
             json={"name": filename, "mimeType": actual_mime, "parents": [folder_id]},
         )
@@ -422,6 +426,48 @@ async def stream_gameplay_video(file_id: str, range_header: str | None) -> Strea
             await client.aclose()
 
     return StreamingResponse(content(), status_code=response.status_code, headers=forwarded)
+
+
+def extract_drive_folder_id(folder_input: str) -> str | None:
+    raw = folder_input.strip()
+    m = re.search(r"drive\.google\.com/drive(?:/u/\d+)?/folders/([A-Za-z0-9_-]+)", raw)
+    if m:
+        return m.group(1)
+    if re.fullmatch(r"[A-Za-z0-9_-]{18,}", raw) and "/" not in raw and "\\" not in raw:
+        return raw
+    return None
+
+
+def link_drive_folder(folder_input: str) -> list[dict[str, Any]]:
+    folder_id = extract_drive_folder_id(folder_input)
+    if not folder_id:
+        raise ValueError("Invalid Google Drive folder URL or ID.")
+    _access_token()
+    files: list[dict[str, Any]] = []
+    page_token = ""
+    while True:
+        params: dict[str, str] = {
+            "q": f"'{folder_id}' in parents and trashed=false",
+            "pageSize": "1000",
+            "orderBy": "createdTime desc",
+            "fields": "nextPageToken,files(id,name,size,mimeType,createdTime,modifiedTime,md5Checksum,webViewLink,videoMediaMetadata)",
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        payload = _drive_request("GET", f"{DRIVE_API}/files", params=params).json()
+        files.extend(
+            item
+            for item in payload.get("files", [])
+            if item.get("mimeType", "").startswith("video/")
+        )
+        page_token = payload.get("nextPageToken", "")
+        if not page_token:
+            break
+    if not files:
+        raise ValueError(
+            "No video files found in that Google Drive folder (or reconnect Google in Connectors to grant Drive folder read access)."
+        )
+    return [_metadata_to_asset(item) for item in files]
 
 
 def set_selected_gameplay(gameplay_id: str | None) -> None:
