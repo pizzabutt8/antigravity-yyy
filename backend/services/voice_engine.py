@@ -535,10 +535,13 @@ async def synthesize_voiceover(
 
     full_text, text_key = _pick_spoken_text(beats, voice_name)
 
-    # 1. Localhost TTS server if connected
-    lh_res = await _synthesize_localhost_tts(full_text, out_mp3, beats, pitch, speed)
-    if lh_res:
-        return lh_res
+    # 1. Localhost TTS server if connected (fall back cleanly to ElevenLabs / Edge TTS on error)
+    try:
+        lh_res = await _synthesize_localhost_tts(full_text, out_mp3, beats, pitch, speed)
+        if lh_res:
+            return lh_res
+    except Exception as exc:
+        log_activity("Mika", f"Custom/Localhost TTS unavailable ({str(exc)[:120]}); falling back to ElevenLabs / Free Voice.")
 
     el = get_connector_with_secrets("elevenlabs")
     el_key = (el or {}).get("_secrets", {}).get("api_key", "")
