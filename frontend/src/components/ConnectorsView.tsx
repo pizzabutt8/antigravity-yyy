@@ -485,18 +485,19 @@ export const ConnectorsView: React.FC = () => {
 
                 {draft && (
                   <>
-                    {provider.key_source === 'environment' ? (
-                      <div className="text-[10px] text-emerald-300">API key is set in backend environment ({provider.id}).</div>
-                    ) : (
-                      <input
-                        type="password"
-                        autoComplete="new-password"
-                        placeholder={provider.configured ? 'Key saved securely; enter to replace' : 'Provider API key'}
-                        value={draft.api_key}
-                        onChange={(event) => updateAIProviderDraft(provider.id, 'api_key', event.target.value)}
-                        className="w-full px-2.5 py-1.5 rounded-lg bg-[#080c14] border border-slate-700 text-xs text-white"
-                      />
+                    {provider.key_source === 'environment' && (
+                      <div className="text-[10px] text-emerald-300">
+                        Using Render environment key ({provider.id}) — paste a new key below anytime to override it without redeploying.
+                      </div>
                     )}
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      placeholder={provider.configured ? 'Enter new OmniRoute API key to replace...' : 'Enter OmniRoute API key (sk-...)'}
+                      value={draft.api_key}
+                      onChange={(event) => updateAIProviderDraft(provider.id, 'api_key', event.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#080c14] border border-slate-700 text-xs text-white"
+                    />
 
                     <div className="grid grid-cols-2 gap-2">
                       <label className="text-[10px] text-slate-400">

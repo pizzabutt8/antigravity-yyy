@@ -149,8 +149,8 @@ def _provider_config(
     secrets = (connector or {}).get("_secrets", {})
     env_key = os.getenv(definition["key_env"], "").strip()
     stored_key = str(secrets.get("api_key", "")).strip()
-    key = env_key or stored_key
-    key_source = "environment" if env_key else "encrypted_storage" if stored_key else ""
+    key = stored_key or env_key
+    key_source = "encrypted_storage" if stored_key else "environment" if env_key else ""
     if key:
         config = {
             **config,
@@ -738,28 +738,16 @@ def update_provider(
     env_key = os.getenv(definition["key_env"], "").strip()
     secret_updates: dict[str, str] = {}
     if api_key is not None and api_key.strip():
-        if env_key:
-            raise ValueError(f"{definition['key_env']} is set on the server and takes precedence.")
         if len(api_key.strip()) > 4096:
             raise ValueError("API key is too long.")
         secret_updates["api_key"] = api_key.strip()
-    if provider_id in PROVIDERS:
-        config_updates = {
-            "enabled": bool(enabled),
-            "priority": priority,
-            "model": model.strip(),
-            "vision_model": vision_model.strip(),
-        }
-    else:
-        config_updates = {
-            "ai_gateway_enabled": bool(enabled),
-            "ai_gateway_priority": priority,
-            "text_model": model.strip(),
-            "vision_model": vision_model.strip(),
-        }
-    configured_key = env_key or str((connector.get("_secrets") or {}).get("api_key", "")).strip()
-    if api_key is not None and api_key.strip() and not env_key:
-        configured_key = api_key.strip()
+    config_updates = {
+        "enabled": bool(enabled),
+        "priority": priority,
+        "model": model.strip(),
+        "vision_model": vision_model.strip(),
+    }
+    configured_key = (api_key.strip() if api_key and api_key.strip() else "") or str((connector.get("_secrets") or {}).get("api_key", "")).strip() or env_key
     save_connector_credentials(
         connector_id,
         config_updates=config_updates,
