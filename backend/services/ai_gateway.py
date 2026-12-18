@@ -71,36 +71,27 @@ def _connector(provider_id: str) -> dict[str, Any] | None:
     cached = _CONNECTOR_CACHE.get(provider_id)
     if cached and time.monotonic() - cached[0] < _CONNECTOR_CACHE_SECONDS:
         return cached[1]
-    connector = get_connector_with_secrets(definition["connector_id"])
-    if not connector:
-        with get_conn() as conn:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO connectors
-                (id, name, category, kind, description, status, config_json, capabilities_json, is_custom, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-                """,
-                (
-                    definition["connector_id"],
-                    definition["name"],
-                    "ai_llm_vision",
-                    "ai_provider",
-                    f"Single-endpoint OmniRoute AI Gateway ({OMNIROUTE_BASE_URL}).",
-                    "configured" if os.getenv(definition["key_env"], "").strip() else "disconnected",
-                    '{"enabled": true, "priority": 1, "model": "auto/best-fast", "vision_model": "auto/best-fast"}',
-                    '["llm", "vision"]',
-                    utc_now(),
-                ),
-            )
-        save_connector_credentials(
-            definition["connector_id"],
-            config_updates={"enabled": True, "priority": 1, "model": "auto/best-fast", "vision_model": "auto/best-fast"},
-            status="configured" if os.getenv(definition["key_env"], "").strip() else "disconnected",
-            last_error="",
-        )
+    try:
         connector = get_connector_with_secrets(definition["connector_id"])
-    if connector:
-        _CONNECTOR_CACHE[provider_id] = (time.monotonic(), connector)
+    except Exception:
+        connector = None
+    if not connector:
+        env_present = bool(os.getenv(definition["key_env"], "").strip())
+        connector = {
+            "id": definition["connector_id"],
+            "name": definition["name"],
+            "category": "ai_llm_vision",
+            "kind": "ai_provider",
+            "status": "configured" if env_present else "disconnected",
+            "config": {
+                "enabled": True,
+                "priority": 1,
+                "model": "auto/best-fast",
+                "vision_model": "auto/best-fast",
+            },
+            "_secrets": {},
+        }
+    _CONNECTOR_CACHE[provider_id] = (time.monotonic(), connector)
     return connector
 
 
@@ -160,13 +151,13 @@ def _provider_config(
     stored_key = str(secrets.get("api_key", "")).strip()
     key = env_key or stored_key
     key_source = "environment" if env_key else "encrypted_storage" if stored_key else ""
-    if key and not config.get("model"):
+    if key:
         config = {
             **config,
-            "enabled": config.get("enabled", True),
+            "enabled": True if len(PROVIDERS) == 1 else config.get("enabled", True),
             "priority": 1,
-            "model": "auto/best-fast",
-            "vision_model": config.get("vision_model") or "auto/best-fast",
+            "model": str(config.get("model", "")).strip() or "auto/best-fast",
+            "vision_model": str(config.get("vision_model", "")).strip() or "auto/best-fast",
         }
     return config, key, key_source
 
@@ -434,7 +425,7 @@ def _provider_candidates(require_vision: bool) -> list[dict[str, Any]]:
         model_id = str(config.get("vision_model" if require_vision else "model", "")).strip()
         if not model_id:
             continue
-        if _PROVIDER_COOLDOWN_UNTIL.get(provider_id, 0) > time.monotonic():
+        if len(PROVIDERS) > 1 and _PROVIDER_COOLDOWN_UNTIL.get(provider_id, 0) > time.monotonic():
             continue
         candidates.append(
             {
@@ -541,18 +532,19 @@ async def _call_provider(
 ) -> str:
     provider_id = candidate["id"]
     model_id = candidate["model"]
-    available = await list_provider_models(provider_id)
-    model_data = next((item for item in available if item["id"] == model_id), None)
-    if not model_data:
-        raise ProviderRequestError(
-            provider_id,
-            f"Selected model '{model_id}' is not currently listed for {candidate['name']}. Refresh models and select an available model.",
-        )
-    if images and model_data.get("supports_vision") is False:
-        raise ProviderRequestError(
-            provider_id,
-            f"Selected model '{model_id}' does not advertise image input support.",
-        )
+    if provider_id != "omniroute":
+        available = await list_provider_models(provider_id)
+        model_data = next((item for item in available if item["id"] == model_id), None)
+        if not model_data:
+            raise ProviderRequestError(
+                provider_id,
+                f"Selected model '{model_id}' is not currently listed for {candidate['name']}. Refresh models and select an available model.",
+            )
+        if images and model_data.get("supports_vision") is False:
+            raise ProviderRequestError(
+                provider_id,
+                f"Selected model '{model_id}' does not advertise image input support.",
+            )
 
     definition = _provider_definition(provider_id)
     url, body = _provider_payload(
@@ -641,19 +633,24 @@ async def _generate(
         )
     failures: list[str] = []
     for candidate in candidates:
-        try:
-            return await _call_provider(
-                candidate,
-                prompt,
-                system_prompt=system_prompt,
-                temperature=temperature,
-                timeout_sec=timeout_sec,
-                images=images,
-            )
-        except ProviderRequestError as exc:
-            failures.append(f"{candidate['name']}: {exc}")
-            if not exc.retryable:
-                raise
+        attempts = 2 if candidate["id"] == "omniroute" else 1
+        for attempt in range(attempts):
+            try:
+                return await _call_provider(
+                    candidate,
+                    prompt,
+                    system_prompt=system_prompt,
+                    temperature=temperature,
+                    timeout_sec=timeout_sec,
+                    images=images,
+                )
+            except ProviderRequestError as exc:
+                failures.append(f"{candidate['name']}: {exc}")
+                if not exc.retryable:
+                    raise
+                if attempt + 1 < attempts:
+                    import asyncio as _asyncio
+                    await _asyncio.sleep(2.0)
     raise RuntimeError("All configured AI providers are unavailable. " + " | ".join(failures))
 
 
