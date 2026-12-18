@@ -239,12 +239,23 @@ def _safe_provider_error(provider_id: str, response: httpx.Response, api_key: st
     if api_key:
         message = message.replace(api_key, "[redacted]")
     lower_message = message.lower()
-    retryable = status in (408, 425, 429, 500, 502, 503, 504)
+    retryable = status in (408, 413, 425, 429, 500, 502, 503, 504)
     if status == 402:
         retryable = True
     if status != 401 and any(
         term in lower_message
-        for term in ("quota", "resource_exhausted", "rate limit", "too many requests", "insufficient credits")
+        for term in (
+            "quota",
+            "resource_exhausted",
+            "rate limit",
+            "too many requests",
+            "insufficient credits",
+            "tokens per minute",
+            "request too large",
+            "tpm",
+            "too many tokens",
+            "payload too large",
+        )
     ):
         retryable = True
 
@@ -673,6 +684,15 @@ async def _call_provider(
     return text
 
 
+def _compact_for_tpm(prompt: str, system_prompt: str) -> tuple[str, str]:
+    c_sys = system_prompt[:1100] + ("\n...[truncated]" if len(system_prompt) > 1100 else "")
+    if len(prompt) > 3400:
+        c_prompt = prompt[:2100] + "\n...[trimmed for token limit]...\n" + prompt[-1200:]
+    else:
+        c_prompt = prompt
+    return c_prompt, c_sys
+
+
 async def _generate(
     prompt: str,
     *,
@@ -689,20 +709,37 @@ async def _generate(
             "select a current model, and set a vision model for image requests."
         )
     failures: list[str] = []
+    cur_prompt = prompt
+    cur_sys = system_prompt
     for candidate in candidates:
         attempts = 2 if candidate["id"] == "omniroute" else 1
         for attempt in range(attempts):
             try:
                 return await _call_provider(
                     candidate,
-                    prompt,
-                    system_prompt=system_prompt,
+                    cur_prompt,
+                    system_prompt=cur_sys,
                     temperature=temperature,
                     timeout_sec=timeout_sec,
                     images=images,
                 )
             except ProviderRequestError as exc:
                 failures.append(f"{candidate['name']}: {exc}")
+                if exc.status_code == 413 or "tokens per minute" in str(exc).lower() or "request too large" in str(exc).lower():
+                    comp_p, comp_s = _compact_for_tpm(cur_prompt, cur_sys)
+                    if comp_p != cur_prompt or comp_s != cur_sys:
+                        cur_prompt, cur_sys = comp_p, comp_s
+                        try:
+                            return await _call_provider(
+                                candidate,
+                                cur_prompt,
+                                system_prompt=cur_sys,
+                                temperature=temperature,
+                                timeout_sec=timeout_sec,
+                                images=images,
+                            )
+                        except ProviderRequestError as exc2:
+                            failures.append(f"{candidate['name']} (compacted): {exc2}")
                 if not exc.retryable:
                     raise
                 if attempt + 1 < attempts:
