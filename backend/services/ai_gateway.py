@@ -30,6 +30,34 @@ PROVIDERS: dict[str, dict[str, str]] = {
         "base_url": OMNIROUTE_BASE_URL,
         "kind": "openai",
     },
+    "gemini": {
+        "name": "Google Gemini",
+        "connector_id": "ai_provider_gemini",
+        "key_env": "GEMINI_API_KEY",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "kind": "gemini",
+    },
+    "groq": {
+        "name": "Groq",
+        "connector_id": "ai_provider_groq",
+        "key_env": "GROQ_API_KEY",
+        "base_url": "https://api.groq.com/openai/v1",
+        "kind": "openai",
+    },
+    "cerebras": {
+        "name": "Cerebras",
+        "connector_id": "ai_provider_cerebras",
+        "key_env": "CEREBRAS_API_KEY",
+        "base_url": "https://api.cerebras.ai/v1",
+        "kind": "openai",
+    },
+    "openrouter": {
+        "name": "OpenRouter",
+        "connector_id": "ai_provider_openrouter",
+        "key_env": "OPENROUTER_API_KEY",
+        "base_url": "https://openrouter.ai/api/v1",
+        "kind": "openai",
+    },
 }
 
 _MODEL_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
@@ -67,7 +95,14 @@ class ProviderRequestError(RuntimeError):
 def _connector(provider_id: str) -> dict[str, Any] | None:
     definition = PROVIDERS.get(provider_id)
     if not definition:
-        raise ValueError(f"Unknown AI provider: {provider_id}")
+        cached = _CONNECTOR_CACHE.get(provider_id)
+        if cached and time.monotonic() - cached[0] < _CONNECTOR_CACHE_SECONDS:
+            return cached[1]
+        connector = get_connector_with_secrets(provider_id)
+        if not connector or connector.get("kind") != "openai_compatible":
+            raise ValueError(f"Unknown AI provider: {provider_id}")
+        _CONNECTOR_CACHE[provider_id] = (time.monotonic(), connector)
+        return connector
     cached = _CONNECTOR_CACHE.get(provider_id)
     if cached and time.monotonic() - cached[0] < _CONNECTOR_CACHE_SECONDS:
         return cached[1]
@@ -77,6 +112,7 @@ def _connector(provider_id: str) -> dict[str, Any] | None:
         connector = None
     if not connector:
         env_present = bool(os.getenv(definition["key_env"], "").strip())
+        default_model = "auto/best-fast" if provider_id == "omniroute" else ""
         connector = {
             "id": definition["connector_id"],
             "name": definition["name"],
@@ -84,10 +120,10 @@ def _connector(provider_id: str) -> dict[str, Any] | None:
             "kind": "ai_provider",
             "status": "configured" if env_present else "disconnected",
             "config": {
-                "enabled": True,
-                "priority": 1,
-                "model": "auto/best-fast",
-                "vision_model": "auto/best-fast",
+                "enabled": provider_id == "omniroute",
+                "priority": list(PROVIDERS).index(provider_id) + 1,
+                "model": default_model,
+                "vision_model": default_model,
             },
             "_secrets": {},
         }
@@ -112,7 +148,17 @@ def _valid_compatible_base_url(value: Any) -> bool:
 
 
 def _dynamic_provider_ids() -> list[str]:
-    return []
+    static_connector_ids = {item["connector_id"] for item in PROVIDERS.values()}
+    static_base_urls = {item["base_url"].rstrip("/").lower() for item in PROVIDERS.values()}
+    return [
+        str(item["id"])
+        for item in list_connectors()
+        if item.get("kind") == "openai_compatible"
+        and item.get("id") not in static_connector_ids
+        and _valid_compatible_base_url((item.get("config") or {}).get("base_url"))
+        and str((item.get("config") or {}).get("base_url", "")).strip().rstrip("/").lower()
+        not in static_base_urls
+    ]
 
 
 def _provider_ids() -> list[str]:
@@ -151,11 +197,21 @@ def _provider_config(
     stored_key = str(secrets.get("api_key", "")).strip()
     key = stored_key or env_key
     key_source = "encrypted_storage" if stored_key else "environment" if env_key else ""
-    if key:
+    if provider_id not in PROVIDERS:
         config = {
             **config,
-            "enabled": True if len(PROVIDERS) == 1 else config.get("enabled", True),
-            "priority": 1,
+            "enabled": config.get(
+                "ai_gateway_enabled", bool(key) and bool((connector or {}).get("is_custom"))
+            ),
+            "priority": config.get("ai_gateway_priority", len(PROVIDERS) + 1),
+            "model": config.get("text_model", ""),
+            "vision_model": config.get("vision_model", ""),
+        }
+    elif provider_id == "omniroute" and key:
+        config = {
+            **config,
+            "enabled": config.get("enabled", True),
+            "priority": config.get("priority", 1),
             "model": str(config.get("model", "")).strip() or "auto/best-fast",
             "vision_model": str(config.get("vision_model", "")).strip() or "auto/best-fast",
         }
@@ -414,6 +470,7 @@ def _record_usage(
 
 
 def _provider_candidates(require_vision: bool) -> list[dict[str, Any]]:
+    all_ready: list[dict[str, Any]] = []
     candidates: list[dict[str, Any]] = []
     provider_ids = _provider_ids()
     for provider_index, provider_id in enumerate(provider_ids):
@@ -425,21 +482,21 @@ def _provider_candidates(require_vision: bool) -> list[dict[str, Any]]:
         model_id = str(config.get("vision_model" if require_vision else "model", "")).strip()
         if not model_id:
             continue
-        if len(PROVIDERS) > 1 and _PROVIDER_COOLDOWN_UNTIL.get(provider_id, 0) > time.monotonic():
-            continue
-        candidates.append(
-            {
-                "id": provider_id,
-                "name": definition["name"],
-                "config": config,
-                "api_key": api_key,
-                "key_source": key_source,
-                "model": model_id,
-                "priority": int(config.get("priority", 99)),
-                "provider_index": provider_index,
-            }
-        )
-    return sorted(candidates, key=lambda item: (item["priority"], item["provider_index"]))
+        entry = {
+            "id": provider_id,
+            "name": definition["name"],
+            "config": config,
+            "api_key": api_key,
+            "key_source": key_source,
+            "model": model_id,
+            "priority": int(config.get("priority", 99)),
+            "provider_index": provider_index,
+        }
+        all_ready.append(entry)
+        if _PROVIDER_COOLDOWN_UNTIL.get(provider_id, 0) <= time.monotonic():
+            candidates.append(entry)
+    chosen = candidates if candidates else all_ready
+    return sorted(chosen, key=lambda item: (item["priority"], item["provider_index"]))
 
 
 def available_provider_configs(require_vision: bool = False) -> list[dict[str, Any]]:
@@ -741,12 +798,20 @@ def update_provider(
         if len(api_key.strip()) > 4096:
             raise ValueError("API key is too long.")
         secret_updates["api_key"] = api_key.strip()
-    config_updates = {
-        "enabled": bool(enabled),
-        "priority": priority,
-        "model": model.strip(),
-        "vision_model": vision_model.strip(),
-    }
+    if provider_id in PROVIDERS:
+        config_updates = {
+            "enabled": bool(enabled),
+            "priority": priority,
+            "model": model.strip(),
+            "vision_model": vision_model.strip(),
+        }
+    else:
+        config_updates = {
+            "ai_gateway_enabled": bool(enabled),
+            "ai_gateway_priority": priority,
+            "text_model": model.strip(),
+            "vision_model": vision_model.strip(),
+        }
     configured_key = (api_key.strip() if api_key and api_key.strip() else "") or str((connector.get("_secrets") or {}).get("api_key", "")).strip() or env_key
     save_connector_credentials(
         connector_id,
