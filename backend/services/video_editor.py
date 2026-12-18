@@ -161,7 +161,7 @@ def _pick_gameplay_asset() -> dict[str, Any] | None:
         rows = [
             dict(r)
             for r in conn.execute("SELECT * FROM gameplay_assets WHERE is_active = 1").fetchall()
-            if r.get("source_type") == "google_drive" or Path(r["file_path"]).exists()
+            if r["source_type"] == "google_drive" or Path(r["file_path"]).exists()
         ]
     if not rows:
         return None
