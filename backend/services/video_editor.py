@@ -236,7 +236,7 @@ async def compose_parkour_short(
         [PYTHON_BIN, str(renderer_script), str(manifest_file), str(out_w), str(out_h)],
         capture_output=True,
         text=True,
-        timeout=90,
+        timeout=300 if is_render else 120,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Overlay renderer failed: {proc.stderr[:400]}")

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import random
 import re
 import shutil
@@ -303,23 +304,39 @@ async def polish_video_with_vex(
         "-t",
         f"{out_dur:.3f}",
     ])
+    is_render = bool(os.getenv("RENDER") or os.getenv("PUBLIC_BASE_URL"))
     if fast_copy_video:
         cmd.extend(["-c:v", "copy"])
     else:
-        cmd.extend(["-c:v", "libx264", "-preset", "superfast", "-threads", "0", "-crf", "19", "-pix_fmt", "yuv420p"])
+        cmd.extend([
+            "-c:v", "libx264",
+            "-preset", "ultrafast" if is_render else "superfast",
+            "-threads", "1" if is_render else "0",
+            "-crf", "22" if is_render else "19",
+            "-pix_fmt", "yuv420p",
+        ])
     cmd.extend([
         "-c:a",
         "aac",
         "-b:a",
-        "192k",
+        "128k" if is_render else "192k",
         "-movflags",
         "+faststart",
         str(polished_tmp),
     ])
 
-    ff_proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=180)
+    try:
+        ff_proc = await asyncio.to_thread(
+            subprocess.run, cmd, capture_output=True, text=True, timeout=420 if is_render else 180
+        )
+        ff_ok = ff_proc.returncode == 0
+        ff_err = ff_proc.stderr[-180:]
+    except Exception as exc:
+        ff_ok = False
+        ff_err = str(exc)[-180:]
+
     final_mp4 = polished_tmp
-    if ff_proc.returncode == 0 and final_mp4.exists() and final_mp4.stat().st_size > 10_000:
+    if ff_ok and final_mp4.exists() and final_mp4.stat().st_size > 10_000:
         final_dur = out_dur
         # Keep pristine master reference for lossless speed tweaks from Final Video Editor
         master_dir = TEMP_DIR / project_id
@@ -331,7 +348,7 @@ async def polish_video_with_vex(
         shutil.copy2(str(raw_video_path), str(final_mp4))
         final_dur = raw_dur
         speed = 1.0
-        log_activity("Vex", f"Polish fallback (kept base cut): {ff_proc.stderr[-180:]}", level="warn", project_id=project_id)
+        log_activity("Vex", f"Polish fallback (kept base cut): {ff_err}", level="warn", project_id=project_id)
 
     if on_progress:
         await on_progress(90, "Vex updating crisp preview thumbnail...")
@@ -422,7 +439,10 @@ async def apply_final_video_speed(project_id: str, target_speed: float) -> dict[
                 "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "21", "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart", str(tmp_out),
             ])
-        proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=180)
+        is_render = bool(os.getenv("RENDER") or os.getenv("PUBLIC_BASE_URL"))
+        proc = await asyncio.to_thread(
+            subprocess.run, cmd, capture_output=True, text=True, timeout=420 if is_render else 180
+        )
         if proc.returncode != 0 or not tmp_out.exists():
             tmp_out.unlink(missing_ok=True)
             raise RuntimeError(f"FFmpeg video speed render failed: {proc.stderr[-300:]}")

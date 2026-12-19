@@ -5,11 +5,18 @@ Invoked via subprocess by video_editor.py so Qt GUI thread runs cleanly and exit
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
+if sys.platform != "win32":
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
 from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QImage, QPainter, QPainterPath, QPen
+
+# Cache decoded & scaled assets across beats so repeated character/meme images aren't decoded 5-15x
+_IMAGE_CACHE: dict[str, tuple[QImage, bool]] = {}
 
 
 def _draw_highlighted_caption(p: QPainter, beat: dict, width: int) -> None:
@@ -60,17 +67,16 @@ def _draw_highlighted_caption(p: QPainter, beat: dict, width: int) -> None:
             is_hl = bool(hw and clean_w == hw.strip(".,!?:;\"'").upper())
             color = QColor(250, 204, 21, 255) if is_hl else QColor(255, 255, 255, 255)
 
-            # Thick crisp black outline + subtle shadow
-            for dx, dy in ((-5, -5), (5, -5), (-5, 5), (5, 5), (-5, 0), (5, 0), (0, -5), (0, 5), (-3, -3), (3, 3), (0, 7)):
-                p.setPen(QColor(0, 0, 0, 245))
+            # Thick crisp black outline
+            p.setPen(QColor(0, 0, 0, 245))
+            for dx, dy in ((-5, -5), (5, -5), (-5, 5), (5, 5), (-5, 0), (5, 0), (0, -5), (0, 5)):
                 p.drawText(int(x + dx), int(y + dy), w)
             p.setPen(color)
             p.drawText(int(x), int(y), w)
             x += fm.horizontalAdvance(word_draw)
 
 
-def _has_transparent_bg(img_path: Path) -> bool:
-    qimg = QImage(str(img_path))
+def _qimage_has_transparent_bg(qimg: QImage) -> bool:
     if qimg.isNull() or not qimg.hasAlphaChannel():
         return False
     w, h = qimg.width(), qimg.height()
@@ -80,9 +86,26 @@ def _has_transparent_bg(img_path: Path) -> bool:
     return trans_corners >= 3
 
 
+def _load_scaled_asset(img_path: str, hint_transparent: bool) -> tuple[QImage | None, bool]:
+    cached = _IMAGE_CACHE.get(img_path)
+    if cached is not None:
+        scaled, was_trans = cached
+        return scaled, (hint_transparent or was_trans)
+    if not img_path or not Path(img_path).exists():
+        return None, False
+    raw = QImage(img_path)
+    if raw.isNull():
+        return None, False
+    is_trans = hint_transparent or _qimage_has_transparent_bg(raw)
+    max_w, max_h = (880, 940) if is_trans else (860, 820)
+    scaled = raw.scaled(max_w, max_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    _IMAGE_CACHE[img_path] = (scaled, is_trans)
+    return scaled, is_trans
+
+
 def _render_single_beat(beat: dict, out_path: Path, out_w: int = 1080, out_h: int = 1920) -> None:
     width, height = 1080, 1920
-    canvas = QImage(out_w, out_h, QImage.Format.Format_ARGB32)
+    canvas = QImage(out_w, out_h, QImage.Format.Format_ARGB32_Premultiplied)
     canvas.fill(QColor(0, 0, 0, 0))
 
     p = QPainter(canvas)
@@ -106,42 +129,38 @@ def _render_single_beat(beat: dict, out_path: Path, out_w: int = 1080, out_h: in
 
     # 3. Centered Visual Asset: Floating transparent sticker for Main Character cutouts OR crisp rounded card for scenes/memes
     img_path = str(beat.get("image_path", ""))
-    if img_path and Path(img_path).exists():
-        pix = QPixmap(img_path)
-        if not pix.isNull():
-            transparent_cutout = bool(beat.get("is_transparent")) or _has_transparent_bg(Path(img_path))
-            if transparent_cutout:
-                max_w, max_h = 880, 940
-                scaled = pix.scaled(max_w, max_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                sw, sh = scaled.width(), scaled.height()
-                x = (width - sw) / 2.0
-                y = 540 + (max_h - sh) / 2.0
-                p.drawPixmap(int(x), int(y), scaled)
-            else:
-                max_w, max_h = 860, 820
-                scaled = pix.scaled(max_w, max_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                sw, sh = scaled.width(), scaled.height()
-                x = (width - sw) / 2.0
-                y = 560 + (max_h - sh) / 2.0
-                card_rect = QRectF(x, y, sw, sh)
+    scaled, transparent_cutout = _load_scaled_asset(img_path, bool(beat.get("is_transparent")))
+    if scaled is not None:
+        if transparent_cutout:
+            max_h = 940
+            sw, sh = scaled.width(), scaled.height()
+            x = (width - sw) / 2.0
+            y = 540 + (max_h - sh) / 2.0
+            p.drawImage(int(x), int(y), scaled)
+        else:
+            max_h = 820
+            sw, sh = scaled.width(), scaled.height()
+            x = (width - sw) / 2.0
+            y = 560 + (max_h - sh) / 2.0
+            card_rect = QRectF(x, y, sw, sh)
 
-                for pad, alpha in ((20, 48), (11, 80), (4, 115)):
-                    sh_path = QPainterPath()
-                    sh_path.addRoundedRect(card_rect.adjusted(-pad, -pad + 8, pad, pad + 8), 26, 26)
-                    p.fillPath(sh_path, QColor(0, 0, 0, alpha))
+            for pad, alpha in ((20, 48), (11, 80), (4, 115)):
+                sh_path = QPainterPath()
+                sh_path.addRoundedRect(card_rect.adjusted(-pad, -pad + 8, pad, pad + 8), 26, 26)
+                p.fillPath(sh_path, QColor(0, 0, 0, alpha))
 
-                clip = QPainterPath()
-                clip.addRoundedRect(card_rect, 22, 22)
-                p.save()
-                p.setClipPath(clip)
-                p.drawPixmap(int(x), int(y), scaled)
-                p.restore()
+            clip = QPainterPath()
+            clip.addRoundedRect(card_rect, 22, 22)
+            p.save()
+            p.setClipPath(clip)
+            p.drawImage(int(x), int(y), scaled)
+            p.restore()
 
-                p.setPen(QPen(QColor(255, 255, 255, 200), 4))
-                p.drawRoundedRect(card_rect, 22, 22)
+            p.setPen(QPen(QColor(255, 255, 255, 200), 4))
+            p.drawRoundedRect(card_rect, 22, 22)
 
     p.end()
-    canvas.save(str(out_path), "PNG")
+    canvas.save(str(out_path), "PNG", 90)
 
 
 def main() -> None:
@@ -153,8 +172,9 @@ def main() -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     _app = QGuiApplication.instance() or QGuiApplication(sys.argv)
-    QFontDatabase.addApplicationFont(r"C:\Windows\Fonts\Nirmala.ttc")
-    QFontDatabase.addApplicationFont(r"C:\Windows\Fonts\seguiemj.ttf")
+    for fp in (r"C:\Windows\Fonts\Nirmala.ttc", r"C:\Windows\Fonts\seguiemj.ttf"):
+        if Path(fp).exists():
+            QFontDatabase.addApplicationFont(fp)
 
     for job in manifest:
         _render_single_beat(job["beat"], Path(job["out_png"]), out_w=out_w, out_h=out_h)
