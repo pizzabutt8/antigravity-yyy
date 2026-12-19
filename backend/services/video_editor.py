@@ -138,21 +138,24 @@ def _generate_pop_sfx(out_wav: Path) -> None:
 
 
 def _ensure_demo_parkour_fallback() -> Path:
-    """Create a procedural colorful vertical 3D-like parkour corridor fallback ONLY if no gameplay clip uploaded yet."""
+    """Create a procedural colorful vertical fallback ONLY if no gameplay clip uploaded yet."""
     demo_path = GAMEPLAY_DIR / "_starter_parkour_loop.mp4"
-    if demo_path.exists():
+    if demo_path.exists() and demo_path.stat().st_size > 1024:
         return demo_path
-    # Clean fast moving gradient blocks fallback via FFmpeg testsrc2 cropped to 9:16
+    demo_path.unlink(missing_ok=True)
+    # Lightweight 360x640@15fps 6s loop (compose_parkour_short scales & -stream_loop -1 loops it)
+    # so Render Free tier (0.1 vCPU) generates it in ~1-2s instead of timing out on 1080x1920 + boxblur.
     subprocess.run(
         [
             FFMPEG_BIN, "-y",
-            "-f", "lavfi", "-i", "testsrc2=size=1080x1920:rate=30:duration=20",
-            "-vf", "eq=saturation=1.4:contrast=1.1,boxblur=2:1",
-            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-f", "lavfi", "-i", "testsrc2=size=360x640:rate=15:duration=6",
+            "-vf", "eq=saturation=1.35:contrast=1.08",
+            "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "28", "-pix_fmt", "yuv420p",
             str(demo_path),
         ],
         capture_output=True,
-        timeout=45,
+        check=True,
+        timeout=120,
     )
     return demo_path
 
@@ -211,7 +214,7 @@ async def compose_parkour_short(
             gameplay_id = gp["id"]
     else:
         gp_path = await asyncio.to_thread(_ensure_demo_parkour_fallback)
-        gp_dur = 20.0
+        gp_dur = 6.0
         gameplay_id = "starter_demo"
         log_activity(worker_name, "No parkour gameplay uploaded yet — using temporary starter loop", level="warn")
 
@@ -316,7 +319,9 @@ async def compose_parkour_short(
     gc.collect()
     print(f"[Mika] Starting FFmpeg composite ({out_w}x{out_h}@{target_fps}fps, drive_stream={bool(drive_input_url)})...", flush=True)
 
-    ff_proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=240)
+    ff_proc = await asyncio.to_thread(
+        subprocess.run, cmd, capture_output=True, text=True, timeout=480 if is_render else 240
+    )
     if ff_proc.returncode != 0 or not out_mp4.exists():
         raise RuntimeError(f"FFmpeg render failed: {ff_proc.stderr[-500:]}")
 
