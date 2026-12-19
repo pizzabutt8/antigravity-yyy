@@ -578,6 +578,9 @@ async def scout_images_for_script(project_id: str, title: str, script_obj: dict[
         f'Reused {reused_count} existing pack images and parallel-downloaded {len(scouted_images)} new Minecraft images for "{title}"',
         project_id=project_id,
     )
+    if scouted_images:
+        from backend.services.supabase_backup import trigger_async_backup
+        trigger_async_backup()
     return {"scouted_images": scouted_images, "beat_hints": beat_hints, "beat_entities": beat_entities}
 
 
@@ -643,6 +646,8 @@ async def scout_minecraft_words(words_or_script: str) -> dict[str, Any]:
 
         _refresh_pack_counts(WEB_PACK_ID)
         retag_pack_minecraft_taxonomy()
+        from backend.services.supabase_backup import trigger_async_backup
+        trigger_async_backup()
         update_agent_state("Pixel", status_text=f"Downloaded {len(downloaded)} MC assets", badge_text="Pack Ready", progress=100)
         log_activity("Pixel", f"Identified {len(subjects)} MC concepts ({len(present_in_pack)} in pack, {len(downloaded)} newly downloaded)")
 
