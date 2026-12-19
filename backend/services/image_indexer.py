@@ -143,6 +143,8 @@ def scan_folder_into_pack(folder_path: str, pack_name: str = "") -> dict[str, An
 
     _refresh_pack_counts(pack_id)
     log_activity("System", f"Indexed {len(files)} images ({added} new) from '{root.name}'")
+    from backend.services.supabase_backup import trigger_async_backup
+    trigger_async_backup()
     return get_pack(pack_id)
 
 
@@ -455,4 +457,6 @@ async def analyze_unanalyzed_images(
         rem = conn.execute("SELECT COUNT(*) FROM image_assets WHERE analyzed = 0").fetchone()[0]
     if analyzed_now:
         log_activity("System", f"Analyzed {analyzed_now} images with Minecraft taxonomy ({rem} remaining)")
+        from backend.services.supabase_backup import trigger_async_backup
+        trigger_async_backup()
     return {"analyzed_now": analyzed_now, "remaining": rem, "taxonomy_updated": retag_stats["updated"]}

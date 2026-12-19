@@ -50,6 +50,11 @@ from backend.services.connectors import (
     youtube_signout,
 )
 from backend.services.director_engine import reject_and_cleanup
+from backend.services.supabase_backup import (
+    restore_studio_state_from_supabase,
+    start_studio_backup_loop,
+    stop_studio_backup_loop,
+)
 from backend.services.hr_director import run_full_hr_studio_inspection
 from backend.services.image_indexer import (
     analyze_unanalyzed_images,
@@ -120,6 +125,7 @@ from backend.services.youtube_publisher import (
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    await asyncio.to_thread(restore_studio_state_from_supabase)
     init_db()
     initialize_connector_store()
     try:
@@ -128,7 +134,11 @@ async def lifespan(_app: FastAPI):
         pass
     await auto_detect_environment()
     start_scheduler()
-    yield
+    start_studio_backup_loop()
+    try:
+        yield
+    finally:
+        await stop_studio_backup_loop()
 
 
 app = FastAPI(title="Auto-Shorts AI Studio", lifespan=lifespan)
@@ -474,7 +484,8 @@ async def api_image_preview(image_id: str, full: bool = False):
         row = conn.execute("SELECT thumb_path, file_path FROM image_assets WHERE id = ?", (image_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Image not found")
-    target = Path(row["file_path"] if full else (row["thumb_path"] or row["file_path"]))
+    thumb_cand = Path(row["thumb_path"]) if row["thumb_path"] else None
+    target = Path(row["file_path"]) if (full or not thumb_cand or not thumb_cand.exists()) else thumb_cand
     if not target.exists():
         raise HTTPException(status_code=404, detail="File missing on disk")
     return FileResponse(target)
