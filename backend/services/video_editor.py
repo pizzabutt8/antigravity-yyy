@@ -61,11 +61,14 @@ def register_gameplay_video(video_path: Path, title: str = "", source_type: str 
     gid = "gp_" + uuid.uuid4().hex[:10]
     thumb = THUMB_CACHE_DIR / f"{gid}.jpg"
     seek = min(3.0, max(0.2, info["duration_sec"] * 0.15))
-    subprocess.run(
-        [FFMPEG_BIN, "-y", "-ss", str(seek), "-i", str(video_path), "-vframes", "1", "-vf", "scale=360:-1", str(thumb)],
-        capture_output=True,
-        timeout=25,
-    )
+    try:
+        subprocess.run(
+            [FFMPEG_BIN, "-y", "-ss", str(seek), "-i", str(video_path), "-vframes", "1", "-vf", "scale=360:-1", str(thumb)],
+            capture_output=True,
+            timeout=45,
+        )
+    except Exception:
+        pass
     now = utc_now()
     with get_conn() as conn:
         inactive_count = conn.execute(

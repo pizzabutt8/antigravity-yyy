@@ -1023,10 +1023,10 @@ export const ConnectorsView: React.FC = () => {
                           >
                             {busyId === 'youtube_oauth' || busyId === 'youtube_loopback'
                               ? 'Opening Google Sign-In...'
-                              : 'Connect / Reconnect Google (YouTube + Drive Library)'}
+                              : 'Connect / Reconnect Google (YouTube)'}
                           </button>
                           <div className="text-[10px] text-slate-400">
-                            Reconnect and approve Drive file access to enable permanent background video storage.
+                            Connect your YouTube account for automatic channel sync & uploading.
                           </div>
                         </div>
                       ) : (

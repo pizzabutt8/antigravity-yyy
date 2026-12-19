@@ -6,7 +6,9 @@ import base64
 import binascii
 import json
 import os
+import re
 import secrets
+import shutil
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -981,6 +983,50 @@ async def api_upload_gameplay(file: UploadFile = File(...), title: str = Form(""
         while chunk := await file.read(2 * 1024 * 1024):
             out.write(chunk)
     return await asyncio.to_thread(register_gameplay_video, dest, title or Path(fname).stem, "upload")
+
+
+@app.post("/api/gameplay/upload-chunk")
+async def api_upload_gameplay_chunk(
+    upload_id: str = Form(...),
+    chunk_index: int = Form(...),
+    file: UploadFile = File(...),
+):
+    if not re.fullmatch(r"[a-f0-9]{8,32}", upload_id) or chunk_index < 0 or chunk_index > 1000:
+        raise HTTPException(status_code=400, detail="Invalid upload chunk metadata")
+    chunk_dir = TEMP_DIR / "gp_uploads" / upload_id
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    part_path = chunk_dir / f"part_{chunk_index:04d}"
+    with open(part_path, "wb") as out:
+        while buf := await file.read(2 * 1024 * 1024):
+            out.write(buf)
+    return {"ok": True, "chunk_index": chunk_index}
+
+
+class GameplayChunkFinishReq(BaseModel):
+    upload_id: str
+    filename: str
+    total_chunks: int
+    title: str = ""
+
+
+@app.post("/api/gameplay/upload-finish")
+async def api_upload_gameplay_finish(body: GameplayChunkFinishReq):
+    if not re.fullmatch(r"[a-f0-9]{8,32}", body.upload_id) or body.total_chunks <= 0 or body.total_chunks > 1000:
+        raise HTTPException(status_code=400, detail="Invalid upload finish metadata")
+    chunk_dir = TEMP_DIR / "gp_uploads" / body.upload_id
+    fname = Path(body.filename or "parkour.mp4").name
+    dest = GAMEPLAY_DIR / f"{uuid.uuid4().hex[:6]}_{fname}"
+    try:
+        with open(dest, "wb") as out:
+            for idx in range(body.total_chunks):
+                part = chunk_dir / f"part_{idx:04d}"
+                if not part.exists():
+                    raise HTTPException(status_code=400, detail=f"Missing upload chunk {idx}")
+                with open(part, "rb") as src:
+                    shutil.copyfileobj(src, out, length=2 * 1024 * 1024)
+        return await asyncio.to_thread(register_gameplay_video, dest, body.title or Path(fname).stem, "upload")
+    finally:
+        shutil.rmtree(chunk_dir, ignore_errors=True)
 
 
 class GameplayUploadSessionReq(BaseModel):

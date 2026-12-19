@@ -3,19 +3,16 @@ import { Gamepad2, Pencil, Trash2, Upload } from 'lucide-react';
 import { api } from '../api';
 import { GameplayAsset } from '../types';
 
-function uploadVideoWithProgress(file: File, onProgress: (pct: number) => void): Promise<any> {
-  return new Promise((resolve, reject) => {
-    const fd = new FormData();
-    fd.append('file', file);
-    fd.append('title', file.name.replace(/\.[^.]+$/, ''));
+const DIRECT_UPLOAD_LIMIT = 32 * 1024 * 1024;
+const CHUNK_SIZE = 16 * 1024 * 1024;
 
+function postFormDataWithProgress(url: string, fd: FormData, onProgress: (loaded: number, total: number) => void): Promise<any> {
+  return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/gameplay/upload');
+    xhr.open('POST', url);
     xhr.timeout = 600000;
     xhr.upload.onprogress = (ev) => {
-      if (ev.lengthComputable) {
-        onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
-      }
+      if (ev.lengthComputable) onProgress(ev.loaded, ev.total);
     };
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
@@ -32,6 +29,47 @@ function uploadVideoWithProgress(file: File, onProgress: (pct: number) => void):
     xhr.ontimeout = () => reject(new Error('Upload timed out.'));
     xhr.send(fd);
   });
+}
+
+async function uploadVideoToStudio(file: File, onProgress: (pct: number) => void): Promise<any> {
+  const title = file.name.replace(/\.[^.]+$/, '');
+  if (file.size <= DIRECT_UPLOAD_LIMIT) {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('title', title);
+    return postFormDataWithProgress('/api/gameplay/upload', fd, (loaded, total) => {
+      onProgress(Math.min(99, Math.round((loaded / Math.max(1, total)) * 100)));
+    });
+  }
+
+  const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+  const uploadId = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
+  for (let idx = 0; idx < totalChunks; idx += 1) {
+    const start = idx * CHUNK_SIZE;
+    const end = Math.min(file.size, start + CHUNK_SIZE);
+    const fd = new FormData();
+    fd.append('upload_id', uploadId);
+    fd.append('chunk_index', String(idx));
+    fd.append('file', file.slice(start, end), `${file.name}.part${idx}`);
+    await postFormDataWithProgress('/api/gameplay/upload-chunk', fd, (loaded) => {
+      onProgress(Math.min(98, Math.round(((start + loaded) / file.size) * 100)));
+    });
+  }
+
+  const res = await fetch('/api/gameplay/upload-finish', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      upload_id: uploadId,
+      filename: file.name,
+      total_chunks: totalChunks,
+      title,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error((await res.text()) || `Upload finish failed (HTTP ${res.status})`);
+  }
+  return res.json();
 }
 
 export const GameplayView: React.FC = () => {
@@ -60,7 +98,7 @@ export const GameplayView: React.FC = () => {
       for (let i = 0; i < files.length; i += 1) {
         const file = files[i];
         setMsg(`Uploading parkour video (${i + 1}/${files.length}): ${file.name}...`);
-        await uploadVideoWithProgress(file, (pct) => setUploadProgress(pct));
+        await uploadVideoToStudio(file, (pct) => setUploadProgress(pct));
       }
       setUploadProgress(100);
       setMsg(`Saved ${files.length} parkour video(s) permanently to your library.`);
@@ -90,7 +128,7 @@ export const GameplayView: React.FC = () => {
       <label className={`rounded-2xl bg-[#151b2b] border-2 border-dashed border-slate-700 hover:border-amber-500/60 p-8 flex flex-col items-center justify-center transition-colors ${busy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
         <Upload className="w-7 h-7 text-amber-400 mb-2" />
         <span className="text-sm font-bold text-white">Upload Parkour Video(s) from PC</span>
-        <span className="text-xs text-slate-400 mt-1">MP4, MOV, MKV, WebM — saved permanently in your library</span>
+        <span className="text-xs text-slate-400 mt-1">MP4, MOV, MKV, WebM — saved permanently in your library (large videos auto-chunked)</span>
         <input
           type="file"
           multiple
