@@ -504,14 +504,7 @@ async def api_gameplay_thumb(gameplay_id: str):
 async def api_gameplay_video(gameplay_id: str, request: Request):
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM gameplay_assets WHERE id=?", (gameplay_id,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="Gameplay video not found")
-    if row["source_type"] == "google_drive":
-        try:
-            return await stream_gameplay_video(row["drive_file_id"], request.headers.get("range"))
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
-    if not Path(row["file_path"]).exists():
+    if not row or not row["file_path"] or not Path(row["file_path"]).exists():
         raise HTTPException(status_code=404, detail="Gameplay video file not found")
     return FileResponse(row["file_path"], media_type="video/mp4")
 
@@ -977,13 +970,7 @@ async def api_analyze_images(body: AnalyzePackReq):
 # --- Parkour Gameplay Assets ---
 @app.get("/api/gameplay")
 async def api_list_gameplay():
-    status = await asyncio.to_thread(drive_status)
-    if status["connected"]:
-        try:
-            await asyncio.to_thread(list_drive_gameplay_assets)
-        except Exception as exc:
-            status = {"connected": False, "error": str(exc)}
-    return {"items": list_gameplay_assets(), "drive_status": status}
+    return {"items": list_gameplay_assets()}
 
 
 @app.post("/api/gameplay/upload")
@@ -1039,10 +1026,10 @@ async def api_gameplay_upload_complete(body: GameplayUploadCompleteReq):
 @app.post("/api/gameplay/link-folder")
 async def api_link_gameplay_folder(body: FolderLinkReq):
     try:
-        if extract_drive_folder_id(body.folder_path):
-            items = await asyncio.to_thread(link_drive_folder, body.folder_path)
-        else:
-            items = await asyncio.to_thread(scan_gameplay_folder, body.folder_path)
+        items = await asyncio.to_thread(scan_gameplay_folder, body.folder_path)
+        if items:
+            from backend.services.supabase_backup import trigger_async_backup
+            trigger_async_backup()
         return {"added": len(items), "items": items}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1055,7 +1042,10 @@ class GameplayRenameReq(BaseModel):
 @app.patch("/api/gameplay/{gameplay_id}")
 async def api_rename_gameplay(gameplay_id: str, body: GameplayRenameReq):
     try:
-        return await asyncio.to_thread(rename_gameplay_asset, gameplay_id, body.title)
+        res = await asyncio.to_thread(rename_gameplay_asset, gameplay_id, body.title)
+        from backend.services.supabase_backup import trigger_async_backup
+        trigger_async_backup()
+        return res
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -1068,6 +1058,8 @@ class GameplaySelectReq(BaseModel):
 async def api_select_gameplay(body: GameplaySelectReq):
     try:
         await asyncio.to_thread(set_selected_gameplay, body.gameplay_id)
+        from backend.services.supabase_backup import trigger_async_backup
+        trigger_async_backup()
         return {"ok": True, "gameplay_id": body.gameplay_id}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1076,7 +1068,18 @@ async def api_select_gameplay(body: GameplaySelectReq):
 @app.delete("/api/gameplay/{gameplay_id}")
 async def api_delete_gameplay(gameplay_id: str):
     try:
+        with get_conn() as conn:
+            row = conn.execute("SELECT file_path FROM gameplay_assets WHERE id = ?", (gameplay_id,)).fetchone()
         await asyncio.to_thread(delete_gameplay_asset, gameplay_id)
+        if row and row["file_path"]:
+            fp = Path(row["file_path"])
+            try:
+                if fp.exists() and GAMEPLAY_DIR.resolve() in fp.resolve().parents:
+                    fp.unlink(missing_ok=True)
+            except Exception:
+                pass
+        from backend.services.supabase_backup import trigger_async_backup
+        trigger_async_backup()
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"ok": True}

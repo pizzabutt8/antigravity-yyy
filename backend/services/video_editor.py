@@ -94,6 +94,8 @@ def register_gameplay_video(video_path: Path, title: str = "", source_type: str 
         )
         row = conn.execute("SELECT * FROM gameplay_assets WHERE id = ?", (gid,)).fetchone()
     log_activity("System", f"Added parkour gameplay video '{title or video_path.name}' ({info['duration_sec']:.1f}s)")
+    from backend.services.supabase_backup import trigger_async_backup
+    trigger_async_backup()
     return dict(row)
 
 
@@ -113,7 +115,12 @@ def scan_gameplay_folder(folder_path: str) -> list[dict[str, Any]]:
 
 def list_gameplay_assets() -> list[dict[str, Any]]:
     with get_conn() as conn:
-        return [dict(r) for r in conn.execute("SELECT * FROM gameplay_assets ORDER BY created_at DESC").fetchall()]
+        rows = conn.execute("SELECT * FROM gameplay_assets ORDER BY created_at DESC").fetchall()
+        return [
+            dict(r)
+            for r in rows
+            if r["source_type"] != "google_drive" and r["file_path"] and Path(r["file_path"]).exists()
+        ]
 
 
 def _generate_pop_sfx(out_wav: Path) -> None:
@@ -165,7 +172,7 @@ def _pick_gameplay_asset() -> dict[str, Any] | None:
         rows = [
             dict(r)
             for r in conn.execute("SELECT * FROM gameplay_assets WHERE is_active = 1").fetchall()
-            if r["source_type"] == "google_drive" or Path(r["file_path"]).exists()
+            if r["source_type"] != "google_drive" and r["file_path"] and Path(r["file_path"]).exists()
         ]
     if not rows:
         return None
@@ -189,29 +196,11 @@ async def compose_parkour_short(
     target_fps = 24 if is_render else 30
 
     gp = _pick_gameplay_asset()
-    drive_input_url = ""
-    drive_auth_header = ""
     gp_path: Path | None = None
     if gp:
-        if gp.get("source_type") == "google_drive":
-            gp_dur = float(gp.get("duration_sec") or 0.0)
-            gameplay_id = gp["id"]
-            if is_render:
-                try:
-                    from backend.services.google_drive import DRIVE_API, _access_token, _validate_file_id
-                    fid = _validate_file_id(gp["drive_file_id"])
-                    tok = await asyncio.to_thread(_access_token)
-                    drive_input_url = f"{DRIVE_API}/files/{fid}?alt=media"
-                    drive_auth_header = f"Authorization: Bearer {tok}\r\n"
-                except Exception:
-                    drive_input_url = ""
-            if not drive_input_url:
-                from backend.services.google_drive import download_gameplay_video
-                gp_path = await asyncio.to_thread(download_gameplay_video, gp)
-        else:
-            gp_path = Path(gp["file_path"])
-            gp_dur = float(gp.get("duration_sec") or 0.0)
-            gameplay_id = gp["id"]
+        gp_path = Path(gp["file_path"])
+        gp_dur = float(gp.get("duration_sec") or 0.0)
+        gameplay_id = gp["id"]
     else:
         gp_path = await asyncio.to_thread(_ensure_demo_parkour_fallback)
         gp_dur = 6.0
@@ -269,19 +258,11 @@ async def compose_parkour_short(
 
     # Fast input seek (-ss before -i); only loop if gameplay clip is shorter than target Short
     cmd = [FFMPEG_BIN, "-y"]
-    if drive_input_url:
-        cmd.extend(["-headers", drive_auth_header, "-reconnect", "1", "-reconnect_streamed", "1"])
-        if gp_dur > 0 and gp_dur < total_duration + 0.5:
-            cmd.extend(["-stream_loop", "-1"])
-        elif start_offset > 0:
-            cmd.extend(["-ss", f"{start_offset:.2f}"])
-        cmd.extend(["-i", drive_input_url])
-    else:
-        if gp_dur > 0 and gp_dur < total_duration + 0.5:
-            cmd.extend(["-stream_loop", "-1"])
-        elif start_offset > 0:
-            cmd.extend(["-ss", f"{start_offset:.2f}"])
-        cmd.extend(["-i", str(gp_path)])
+    if gp_dur > 0 and gp_dur < total_duration + 0.5:
+        cmd.extend(["-stream_loop", "-1"])
+    elif start_offset > 0:
+        cmd.extend(["-ss", f"{start_offset:.2f}"])
+    cmd.extend(["-i", str(gp_path)])
 
     cmd.extend(["-i", str(audio_path)])  # input 1 = voiceover audio
     cmd.extend(["-f", "concat", "-safe", "0", "-i", str(concat_file)])  # input 2 = timed beat overlays
@@ -317,7 +298,7 @@ async def compose_parkour_short(
 
     import gc
     gc.collect()
-    print(f"[Mika] Starting FFmpeg composite ({out_w}x{out_h}@{target_fps}fps, drive_stream={bool(drive_input_url)})...", flush=True)
+    print(f"[Mika] Starting FFmpeg composite ({out_w}x{out_h}@{target_fps}fps, gp={Path(gp_path).name})...", flush=True)
 
     ff_proc = await asyncio.to_thread(
         subprocess.run, cmd, capture_output=True, text=True, timeout=480 if is_render else 240
