@@ -413,13 +413,13 @@ async def apply_final_video_speed(project_id: str, target_speed: float) -> dict[
                 "-filter_complex",
                 f"[0:v]setpts=PTS/{rel_factor:.4f}[vout];[0:a]{_atempo_filter_expr(rel_factor)}[aout]",
                 "-map", "[vout]", "-map", "[aout]",
-                "-c:v", "libx264", "-preset", "superfast", "-threads", "0", "-crf", "19", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "21", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(tmp_out),
             ])
         else:
             cmd.extend([
                 "-vf", f"setpts=PTS/{rel_factor:.4f}",
-                "-c:v", "libx264", "-preset", "superfast", "-threads", "0", "-crf", "19", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "21", "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart", str(tmp_out),
             ])
         proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=180)

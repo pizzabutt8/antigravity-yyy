@@ -181,16 +181,34 @@ async def compose_parkour_short(
     work_dir = TEMP_DIR / project_id
     work_dir.mkdir(parents=True, exist_ok=True)
 
+    is_render = bool(os.getenv("RENDER") or os.getenv("PUBLIC_BASE_URL"))
+    out_w, out_h = (720, 1280) if is_render else (1080, 1920)
+    target_fps = 24 if is_render else 30
+
     gp = _pick_gameplay_asset()
+    drive_input_url = ""
+    drive_auth_header = ""
+    gp_path: Path | None = None
     if gp:
         if gp.get("source_type") == "google_drive":
-            from backend.services.google_drive import download_gameplay_video
-
-            gp_path = await asyncio.to_thread(download_gameplay_video, gp)
+            gp_dur = float(gp.get("duration_sec") or 0.0)
+            gameplay_id = gp["id"]
+            if is_render:
+                try:
+                    from backend.services.google_drive import DRIVE_API, _access_token, _validate_file_id
+                    fid = _validate_file_id(gp["drive_file_id"])
+                    tok = await asyncio.to_thread(_access_token)
+                    drive_input_url = f"{DRIVE_API}/files/{fid}?alt=media"
+                    drive_auth_header = f"Authorization: Bearer {tok}\r\n"
+                except Exception:
+                    drive_input_url = ""
+            if not drive_input_url:
+                from backend.services.google_drive import download_gameplay_video
+                gp_path = await asyncio.to_thread(download_gameplay_video, gp)
         else:
             gp_path = Path(gp["file_path"])
-        gp_dur = float(gp.get("duration_sec") or 0.0)
-        gameplay_id = gp["id"]
+            gp_dur = float(gp.get("duration_sec") or 0.0)
+            gameplay_id = gp["id"]
     else:
         gp_path = await asyncio.to_thread(_ensure_demo_parkour_fallback)
         gp_dur = 20.0
@@ -200,7 +218,7 @@ async def compose_parkour_short(
     if on_progress:
         await on_progress(15, "Rendering Hindi captions, emojis & image cards...")
 
-    # 1. Render all transparent 1080x1920 PNG overlay frames via standalone Qt subprocess
+    # 1. Render all transparent PNG overlay frames via standalone Qt subprocess (at target out_w x out_h)
     manifest = []
     for idx, b in enumerate(matched_beats):
         out_png = work_dir / f"beat_{idx:03d}.png"
@@ -209,9 +227,10 @@ async def compose_parkour_short(
     manifest_file.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
 
     renderer_script = Path(__file__).resolve().parent / "caption_renderer.py"
+    print(f"[Mika] Rendering {len(manifest)} beat PNGs at {out_w}x{out_h}...", flush=True)
     proc = await asyncio.to_thread(
         subprocess.run,
-        [PYTHON_BIN, str(renderer_script), str(manifest_file)],
+        [PYTHON_BIN, str(renderer_script), str(manifest_file), str(out_w), str(out_h)],
         capture_output=True,
         text=True,
         timeout=90,
@@ -225,10 +244,6 @@ async def compose_parkour_short(
     # 2. Build FFmpeg concat overlay stream + fast-seek parkour background (low RAM/CPU for Render Free tier)
     out_mp4 = work_dir / f"{project_id}_base.mp4"
     out_thumb = RENDERS_DIR / f"{project_id}_thumb.jpg"
-
-    is_render = bool(os.getenv("RENDER") or os.getenv("PUBLIC_BASE_URL"))
-    out_w, out_h = (720, 1280) if is_render else (1080, 1920)
-    target_fps = 24 if is_render else 30
 
     start_offset = 0.0
     if gp_dur > total_duration + 2.0:
@@ -251,11 +266,20 @@ async def compose_parkour_short(
 
     # Fast input seek (-ss before -i); only loop if gameplay clip is shorter than target Short
     cmd = [FFMPEG_BIN, "-y"]
-    if gp_dur > 0 and gp_dur < total_duration + 0.5:
-        cmd.extend(["-stream_loop", "-1"])
-    elif start_offset > 0:
-        cmd.extend(["-ss", f"{start_offset:.2f}"])
-    cmd.extend(["-i", str(gp_path)])
+    if drive_input_url:
+        cmd.extend(["-headers", drive_auth_header, "-reconnect", "1", "-reconnect_streamed", "1"])
+        if gp_dur > 0 and gp_dur < total_duration + 0.5:
+            cmd.extend(["-stream_loop", "-1"])
+        elif start_offset > 0:
+            cmd.extend(["-ss", f"{start_offset:.2f}"])
+        cmd.extend(["-i", drive_input_url])
+    else:
+        if gp_dur > 0 and gp_dur < total_duration + 0.5:
+            cmd.extend(["-stream_loop", "-1"])
+        elif start_offset > 0:
+            cmd.extend(["-ss", f"{start_offset:.2f}"])
+        cmd.extend(["-i", str(gp_path)])
+
     cmd.extend(["-i", str(audio_path)])  # input 1 = voiceover audio
     cmd.extend(["-f", "concat", "-safe", "0", "-i", str(concat_file)])  # input 2 = timed beat overlays
 
@@ -263,7 +287,7 @@ async def compose_parkour_short(
         f"[0:v]trim=duration={total_duration:.3f},setpts=PTS-STARTPTS,"
         f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1,fps={target_fps},"
         f"eq=brightness=-0.03:contrast=1.05:saturation=1.10[bg];"
-        f"[2:v]scale={out_w}:{out_h},fps={target_fps},format=rgba[ov];"
+        f"[2:v]fps={target_fps},format=rgba[ov];"
         f"[bg][ov]overlay=0:0:shortest=1,vignette=angle=PI/7,fade=t=in:st=0:d=0.12[vfinal];"
         f"[1:a]volume=1.12[aout]"
     )
@@ -275,15 +299,22 @@ async def compose_parkour_short(
         "-t", f"{total_duration:.3f}",
         "-c:v", "libx264",
         "-preset", "ultrafast" if is_render else "superfast",
-        "-threads", "0",
+        "-threads", "1" if is_render else "0",
+        "-x264-params", "rc-lookahead=8:ref=1:bframes=0" if is_render else "ref=2",
+        "-maxrate", "2500k",
+        "-bufsize", "2500k",
         "-g", "24",
-        "-crf", "22" if is_render else "20",
+        "-crf", "23" if is_render else "20",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac",
-        "-b:a", "192k",
+        "-b:a", "128k" if is_render else "192k",
         "-movflags", "+faststart",
         str(out_mp4),
     ])
+
+    import gc
+    gc.collect()
+    print(f"[Mika] Starting FFmpeg composite ({out_w}x{out_h}@{target_fps}fps, drive_stream={bool(drive_input_url)})...", flush=True)
 
     ff_proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=240)
     if ff_proc.returncode != 0 or not out_mp4.exists():

@@ -80,14 +80,17 @@ def _has_transparent_bg(img_path: Path) -> bool:
     return trans_corners >= 3
 
 
-def _render_single_beat(beat: dict, out_path: Path, width: int = 1080, height: int = 1920) -> None:
-    canvas = QImage(width, height, QImage.Format.Format_ARGB32)
+def _render_single_beat(beat: dict, out_path: Path, out_w: int = 1080, out_h: int = 1920) -> None:
+    width, height = 1080, 1920
+    canvas = QImage(out_w, out_h, QImage.Format.Format_ARGB32)
     canvas.fill(QColor(0, 0, 0, 0))
 
     p = QPainter(canvas)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    if out_w != width or out_h != height:
+        p.scale(out_w / float(width), out_h / float(height))
 
     # 1. Top Bold Highlighted Hinglish/Hindi Caption
     _draw_highlighted_caption(p, beat, width)
@@ -143,8 +146,10 @@ def _render_single_beat(beat: dict, out_path: Path, width: int = 1080, height: i
 
 def main() -> None:
     if len(sys.argv) < 2:
-        raise SystemExit("Usage: caption_renderer.py <manifest.json>")
+        raise SystemExit("Usage: caption_renderer.py <manifest.json> [width] [height]")
     manifest_path = Path(sys.argv[1])
+    out_w = int(sys.argv[2]) if len(sys.argv) >= 3 else 1080
+    out_h = int(sys.argv[3]) if len(sys.argv) >= 4 else 1920
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     _app = QGuiApplication.instance() or QGuiApplication(sys.argv)
@@ -152,7 +157,7 @@ def main() -> None:
     QFontDatabase.addApplicationFont(r"C:\Windows\Fonts\seguiemj.ttf")
 
     for job in manifest:
-        _render_single_beat(job["beat"], Path(job["out_png"]))
+        _render_single_beat(job["beat"], Path(job["out_png"]), out_w=out_w, out_h=out_h)
 
 
 if __name__ == "__main__":
