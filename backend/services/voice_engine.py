@@ -49,33 +49,34 @@ VOICE_PRESETS: dict[str, dict[str, Any]] = {
     "funny_meme": {"label": "Funny High Meme", "pitch": 4.6, "speed": 1.16},
 }
 
-# Expressive tone profiles applied cleanly per beat emotion arc (subtle natural pitch/tempo/energy modulation)
+# Expressive delivery profiles per beat emotion arc: NEVER shifts pitch/voice identity between beats,
+# expressing emotion cleanly through natural pacing (tempo) and vocal energy (volume).
 EMOTION_TONE_FX: dict[str, dict[str, float]] = {
-    "shocked": {"pitch_st": 0.9, "tempo": 1.06, "vol": 1.08},
-    "angry": {"pitch_st": 0.6, "tempo": 1.06, "vol": 1.10},
-    "evil": {"pitch_st": -1.1, "tempo": 0.99, "vol": 1.05},
-    "scared": {"pitch_st": -0.7, "tempo": 1.04, "vol": 1.00},
-    "crying": {"pitch_st": -0.6, "tempo": 0.97, "vol": 0.95},
-    "sad": {"pitch_st": -0.6, "tempo": 0.97, "vol": 0.95},
-    "pleading": {"pitch_st": 0.4, "tempo": 0.98, "vol": 0.98},
-    "laughing": {"pitch_st": 1.1, "tempo": 1.07, "vol": 1.06},
-    "funny": {"pitch_st": 1.0, "tempo": 1.06, "vol": 1.05},
-    "cool": {"pitch_st": 0.4, "tempo": 1.04, "vol": 1.04},
-    "money": {"pitch_st": 0.8, "tempo": 1.05, "vol": 1.06},
-    "curious": {"pitch_st": 0.5, "tempo": 1.03, "vol": 1.02},
-    "confused": {"pitch_st": 0.6, "tempo": 1.02, "vol": 1.00},
-    "speechless": {"pitch_st": -0.3, "tempo": 0.98, "vol": 0.96},
-    "mind_blown": {"pitch_st": 1.1, "tempo": 1.07, "vol": 1.08},
+    "shocked": {"pitch_st": 0.0, "tempo": 1.06, "vol": 1.10},
+    "angry": {"pitch_st": 0.0, "tempo": 1.07, "vol": 1.12},
+    "evil": {"pitch_st": 0.0, "tempo": 0.96, "vol": 1.06},
+    "scared": {"pitch_st": 0.0, "tempo": 1.05, "vol": 1.00},
+    "crying": {"pitch_st": 0.0, "tempo": 0.95, "vol": 0.94},
+    "sad": {"pitch_st": 0.0, "tempo": 0.95, "vol": 0.94},
+    "pleading": {"pitch_st": 0.0, "tempo": 0.97, "vol": 0.98},
+    "laughing": {"pitch_st": 0.0, "tempo": 1.07, "vol": 1.08},
+    "funny": {"pitch_st": 0.0, "tempo": 1.06, "vol": 1.06},
+    "cool": {"pitch_st": 0.0, "tempo": 1.03, "vol": 1.04},
+    "money": {"pitch_st": 0.0, "tempo": 1.05, "vol": 1.07},
+    "curious": {"pitch_st": 0.0, "tempo": 1.02, "vol": 1.02},
+    "confused": {"pitch_st": 0.0, "tempo": 1.00, "vol": 1.00},
+    "speechless": {"pitch_st": 0.0, "tempo": 0.96, "vol": 0.96},
+    "mind_blown": {"pitch_st": 0.0, "tempo": 1.07, "vol": 1.10},
 }
 
 
 def get_voice_settings_snapshot() -> dict[str, Any]:
-    """Read current active voice changer configuration from DB + ElevenLabs connector."""
+    """Read current active voice configuration from DB + ElevenLabs connector."""
     el = get_connector_with_secrets("elevenlabs")
     el_cfg = (el or {}).get("config", {})
     voice_name = get_setting("voice_name", "") or el_cfg.get("free_voice") or "hi-IN-MadhurNeural"
-    preset = get_setting("voice_preset", "hype_catkin")
-    preset_defaults = VOICE_PRESETS.get(preset, VOICE_PRESETS["hype_catkin"])
+    preset = get_setting("voice_preset", "normal")
+    preset_defaults = VOICE_PRESETS.get(preset, VOICE_PRESETS["normal"])
     try:
         pitch = float(get_setting("voice_pitch_semitones", str(preset_defaults["pitch"])))
     except Exception:
@@ -283,7 +284,7 @@ def _apply_emotion_arc_prosody(
     if len(merged) <= 1:
         emo = merged[0]["emotion"] if merged else "curious"
         fx = EMOTION_TONE_FX.get(emo, {"pitch_st": 0.0, "tempo": 1.0, "vol": 1.0})
-        eff_pitch = base_pitch_semitones + fx["pitch_st"]
+        eff_pitch = base_pitch_semitones
         eff_tempo = base_tempo * fx["tempo"]
         new_dur = _apply_voice_changer_fx(audio_path, eff_pitch, eff_tempo)
         scale = new_dur / max(0.1, total_dur)
@@ -304,13 +305,16 @@ def _apply_emotion_arc_prosody(
         en = total_dur if gi == len(merged) - 1 else float(g["beats"][-1]["end_sec"])
         old_d = max(0.15, en - st)
         fx = EMOTION_TONE_FX.get(g["emotion"], {"pitch_st": 0.0, "tempo": 1.0, "vol": 1.0})
-        eff_pitch = max(-8.0, min(8.0, base_pitch_semitones + fx["pitch_st"]))
+        # Lock voice pitch consistently across every emotion arc so the speaker never changes voice mid-script
+        eff_pitch = max(-8.0, min(8.0, base_pitch_semitones))
         eff_tempo = max(0.85, min(1.38, base_tempo * fx["tempo"]))
         p_ratio = round(2.0 ** (eff_pitch / 12.0), 4)
         lbl = f"[arc{gi}]"
         chain = f"[0:a]atrim=start={st:.3f}:end={en:.3f},asetpts=PTS-STARTPTS"
-        if abs(eff_pitch) >= 0.1 or abs(eff_tempo - 1.0) >= 0.01:
+        if abs(eff_pitch) >= 0.1:
             chain += f",rubberband=pitch={p_ratio}:tempo={eff_tempo:.3f}"
+        elif abs(eff_tempo - 1.0) >= 0.01:
+            chain += f",atempo={eff_tempo:.3f}"
         if abs(fx["vol"] - 1.0) >= 0.02:
             chain += f",volume={fx['vol']:.2f}"
         chain += lbl
@@ -560,9 +564,9 @@ async def synthesize_voiceover(
             "text": full_text,
             "model_id": model_id,
             "voice_settings": {
-                "stability": stability,
-                "similarity_boost": similarity,
-                "style": 0.60,
+                "stability": min(stability, 0.35),
+                "similarity_boost": max(similarity, 0.80),
+                "style": 0.78,
                 "use_speaker_boost": True,
             },
         }

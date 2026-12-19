@@ -351,9 +351,9 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
     default_settings = {
         "caption_script_mode": "hinglish",  # 'hinglish' | 'devanagari'
         "voice_name": "hi-IN-MadhurNeural",
-        "voice_preset": "hype_catkin",
+        "voice_preset": "normal",
         "voice_pitch_semitones": "0",
-        "voice_speed": "1.10",
+        "voice_speed": "1.06",
         "video_speed": "1.00",
         "manual_approval_gate": "0",
         "auto_continuous_mode": "0",
