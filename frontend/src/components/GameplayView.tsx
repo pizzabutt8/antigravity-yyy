@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { FolderOpen, Gamepad2, Pencil, Trash2, Upload } from 'lucide-react';
+import { Gamepad2, Pencil, Trash2, Upload } from 'lucide-react';
 import { api } from '../api';
 import { GameplayAsset } from '../types';
 
@@ -36,7 +36,6 @@ function uploadVideoWithProgress(file: File, onProgress: (pct: number) => void):
 
 export const GameplayView: React.FC = () => {
   const [items, setItems] = useState<GameplayAsset[]>([]);
-  const [folderPath, setFolderPath] = useState('');
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
@@ -74,22 +73,6 @@ export const GameplayView: React.FC = () => {
     }
   };
 
-  const handleLinkFolder = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!folderPath.trim()) return;
-    setBusy(true);
-    try {
-      const res = await api.linkGameplayFolder(folderPath.trim());
-      setMsg(`Added ${res.added} gameplay video(s).`);
-      setFolderPath('');
-      await load();
-    } catch (err: any) {
-      setMsg(`Error: ${err.message}`);
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
     <div className="p-5 max-w-6xl mx-auto space-y-5">
       <div>
@@ -98,52 +81,28 @@ export const GameplayView: React.FC = () => {
           Parkour Background Gameplay Library
         </h2>
         <p className="text-xs text-slate-400">
-          Upload your Minecraft / GTA / Subway Surfers parkour clips directly. Videos are saved permanently and composited locally for fast, reliable Shorts rendering.
+          Upload your Minecraft / GTA / Subway Surfers parkour clips directly from your PC. Videos are saved permanently and composited locally for fast Shorts rendering.
         </p>
       </div>
 
       {msg && <div className="px-4 py-2 rounded-xl bg-slate-800 text-xs text-amber-200">{msg}</div>}
 
-      <div className="px-4 py-3 rounded-xl border text-xs bg-emerald-500/10 border-emerald-500/30 text-emerald-200">
-        Direct permanent upload enabled. Uploaded parkour clips are backed up automatically and stay saved across reloads and restarts.
-      </div>
-
-      <div className="grid md:grid-cols-2 gap-4">
-        <label className={`rounded-2xl bg-[#151b2b] border border-dashed border-slate-700 hover:border-amber-500/60 p-4 flex flex-col items-center justify-center ${busy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
-          <Upload className="w-6 h-6 text-amber-400 mb-1.5" />
-          <span className="text-sm font-bold text-white">Upload Parkour Video(s) Permanently</span>
-          <span className="text-[11px] text-slate-400 mt-0.5">MP4, MOV, MKV, WebM</span>
-          <input
-            type="file"
-            multiple
-            accept=".mp4,.mov,.mkv,.webm,.avi,video/*"
-            className="hidden"
-            disabled={busy}
-            onChange={(e) => {
-              handleUpload(e.target.files);
-              e.target.value = '';
-            }}
-          />
-        </label>
-
-        <form onSubmit={handleLinkFolder} className="rounded-2xl bg-[#151b2b] border border-slate-800 p-4 space-y-3">
-          <div className="text-sm font-bold text-white flex items-center gap-2">
-            <FolderOpen className="w-4 h-4 text-amber-400" />
-            Scan Server/Local Parkour Folder
-          </div>
-          <div className="flex gap-2">
-            <input
-              value={folderPath}
-              onChange={(e) => setFolderPath(e.target.value)}
-              placeholder="/path/to/parkour-clips"
-              className="flex-1 px-3 py-2 rounded-xl bg-[#0d111a] border border-slate-700 text-xs text-white focus:outline-none focus:border-amber-400"
-            />
-            <button disabled={busy} className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-white cursor-pointer">
-              Scan
-            </button>
-          </div>
-        </form>
-      </div>
+      <label className={`rounded-2xl bg-[#151b2b] border-2 border-dashed border-slate-700 hover:border-amber-500/60 p-8 flex flex-col items-center justify-center transition-colors ${busy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
+        <Upload className="w-7 h-7 text-amber-400 mb-2" />
+        <span className="text-sm font-bold text-white">Upload Parkour Video(s) from PC</span>
+        <span className="text-xs text-slate-400 mt-1">MP4, MOV, MKV, WebM — saved permanently in your library</span>
+        <input
+          type="file"
+          multiple
+          accept=".mp4,.mov,.mkv,.webm,.avi,video/*"
+          className="hidden"
+          disabled={busy}
+          onChange={(e) => {
+            handleUpload(e.target.files);
+            e.target.value = '';
+          }}
+        />
+      </label>
 
       {uploadProgress !== null && (
         <div className="space-y-1">
@@ -178,7 +137,7 @@ export const GameplayView: React.FC = () => {
               <div className="min-w-0">
                 <div className="text-xs font-bold text-white truncate">{gp.title}</div>
                 <div className="text-[10px] text-slate-400">
-                  {gp.fps} fps · {gp.file_size_bytes ? `${(gp.file_size_bytes / (1024 * 1024)).toFixed(1)} MB · ` : ''}{gp.source_type}
+                  {gp.fps} fps · {gp.file_size_bytes ? `${(gp.file_size_bytes / (1024 * 1024)).toFixed(1)} MB` : 'Saved'}
                 </div>
                 {gp.created_at && <div className="text-[10px] text-slate-500">{new Date(gp.created_at).toLocaleDateString()}</div>}
               </div>

@@ -1174,7 +1174,10 @@ async def spa_fallback(full_path: str):
         raise HTTPException(status_code=404, detail="API endpoint not found")
     index_file = FRONTEND_DIST_DIR / "index.html"
     if index_file.exists():
-        return FileResponse(index_file)
+        return FileResponse(
+            index_file,
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
     return HTMLResponse(
         "<h3>Frontend not built yet. Run <code>npm run build</code> inside <code>frontend/</code>.</h3>",
         status_code=503,
