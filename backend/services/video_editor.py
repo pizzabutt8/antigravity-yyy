@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import random
 import struct
 import subprocess
@@ -221,43 +222,51 @@ async def compose_parkour_short(
     if on_progress:
         await on_progress(45, "Compositing parkour background & timed image overlays with FFmpeg...")
 
-    # 2. Build FFmpeg filter_complex_script to composite parkour BG + all timed PNG overlays
+    # 2. Build FFmpeg concat overlay stream + fast-seek parkour background (low RAM/CPU for Render Free tier)
     out_mp4 = work_dir / f"{project_id}_base.mp4"
     out_thumb = RENDERS_DIR / f"{project_id}_thumb.jpg"
+
+    is_render = bool(os.getenv("RENDER") or os.getenv("PUBLIC_BASE_URL"))
+    out_w, out_h = (720, 1280) if is_render else (1080, 1920)
+    target_fps = 24 if is_render else 30
 
     start_offset = 0.0
     if gp_dur > total_duration + 2.0:
         start_offset = round(random.uniform(0.0, gp_dur - total_duration - 1.0), 2)
 
-    cmd = [FFMPEG_BIN, "-y", "-stream_loop", "-1", "-ss", str(start_offset), "-i", str(gp_path)]
-    cmd.extend(["-i", str(audio_path)])  # input 1 = voiceover audio
-
-    # Inputs 2..N+1 = beat PNG overlays
-    for item in manifest:
-        cmd.extend(["-i", item["out_png"]])
-
-    filter_lines = [
-        # Scale, crop, and grade gameplay cleanly to 1080x1920 9:16 so character cutouts & captions pop
-        f"[0:v]trim=duration={total_duration:.3f},setpts=PTS-STARTPTS,"
-        "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=30,"
-        "eq=brightness=-0.04:contrast=1.05:saturation=1.10[bg]"
-    ]
-
-    cur_v = "[bg]"
+    # Write ffconcat manifest so FFmpeg composites ALL beats with a SINGLE overlay filter
+    concat_file = work_dir / "overlays.ffconcat"
+    concat_lines = ["ffconcat version 1.0"]
     for idx, b in enumerate(matched_beats):
-        inp = f"[{2 + idx}:v]"
-        nxt = f"[v{idx}]"
         st = float(b.get("start_sec", 0.0))
-        en = float(b.get("end_sec", st + 1.0))
-        # Smooth 120ms upward spring-pop entry motion on every beat switch
-        y_expr = f"if(lt(t-{st:.3f},0.12),round(34*(1-(t-{st:.3f})/0.12)*(1-(t-{st:.3f})/0.12)),0)"
-        filter_lines.append(f"{cur_v}{inp}overlay=x=0:y='{y_expr}':enable='between(t,{st:.3f},{en:.3f})'{nxt}")
-        cur_v = nxt
+        next_st = float(matched_beats[idx + 1].get("start_sec", total_duration)) if idx + 1 < len(matched_beats) else total_duration
+        dur = max(0.05, next_st - st)
+        png_path = Path(manifest[idx]["out_png"]).resolve().as_posix()
+        concat_lines.append(f"file '{png_path}'")
+        concat_lines.append(f"duration {dur:.3f}")
+    if manifest:
+        last_png = Path(manifest[-1]["out_png"]).resolve().as_posix()
+        concat_lines.append(f"file '{last_png}'")
+    concat_file.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
-    # Bake crisp color grade, subtle vignette, and smooth fade-in in Pass 1 so Vex can fast-mux SFX/trim (-c:v copy)
-    filter_lines.append(f"{cur_v}eq=contrast=1.04:saturation=1.08:brightness=0.01,vignette=angle=PI/7,fade=t=in:st=0:d=0.12[vfinal]")
-    filter_lines.append("[1:a]volume=1.12[aout]")
-    filter_graph = ";".join(filter_lines)
+    # Fast input seek (-ss before -i); only loop if gameplay clip is shorter than target Short
+    cmd = [FFMPEG_BIN, "-y"]
+    if gp_dur > 0 and gp_dur < total_duration + 0.5:
+        cmd.extend(["-stream_loop", "-1"])
+    elif start_offset > 0:
+        cmd.extend(["-ss", f"{start_offset:.2f}"])
+    cmd.extend(["-i", str(gp_path)])
+    cmd.extend(["-i", str(audio_path)])  # input 1 = voiceover audio
+    cmd.extend(["-f", "concat", "-safe", "0", "-i", str(concat_file)])  # input 2 = timed beat overlays
+
+    filter_graph = (
+        f"[0:v]trim=duration={total_duration:.3f},setpts=PTS-STARTPTS,"
+        f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1,fps={target_fps},"
+        f"eq=brightness=-0.03:contrast=1.05:saturation=1.10[bg];"
+        f"[2:v]scale={out_w}:{out_h},fps={target_fps},format=rgba[ov];"
+        f"[bg][ov]overlay=0:0:shortest=1,vignette=angle=PI/7,fade=t=in:st=0:d=0.12[vfinal];"
+        f"[1:a]volume=1.12[aout]"
+    )
 
     cmd.extend([
         "-filter_complex", filter_graph,
@@ -265,10 +274,10 @@ async def compose_parkour_short(
         "-map", "[aout]",
         "-t", f"{total_duration:.3f}",
         "-c:v", "libx264",
-        "-preset", "superfast",
+        "-preset", "ultrafast" if is_render else "superfast",
         "-threads", "0",
-        "-g", "15",
-        "-crf", "20",
+        "-g", "24",
+        "-crf", "22" if is_render else "20",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac",
         "-b:a", "192k",
