@@ -233,7 +233,11 @@ async def polish_video_with_vex(
     polished_tmp.parent.mkdir(parents=True, exist_ok=True)
     out_thumb = RENDERS_DIR / f"{project_id}_thumb.jpg"
 
-    cmd: list[str] = [FFMPEG_BIN, "-y", "-i", str(raw_video_path)]
+    is_render = bool(os.getenv("RENDER") or os.getenv("PUBLIC_BASE_URL"))
+    cmd: list[str] = [FFMPEG_BIN, "-y"]
+    if is_render:
+        cmd.extend(["-nostats", "-loglevel", "error", "-filter_threads", "1", "-filter_complex_threads", "1", "-threads", "1"])
+    cmd.extend(["-i", str(raw_video_path)])
     sfx_order = ["pop", "whoosh", "boom", "chime"]
     for idx_s, name in enumerate(sfx_order):
         cmd.extend(["-i", str(sfx_files[name])])
@@ -304,7 +308,6 @@ async def polish_video_with_vex(
         "-t",
         f"{out_dur:.3f}",
     ])
-    is_render = bool(os.getenv("RENDER") or os.getenv("PUBLIC_BASE_URL"))
     if fast_copy_video:
         cmd.extend(["-c:v", "copy"])
     else:
@@ -324,8 +327,9 @@ async def polish_video_with_vex(
         "+faststart",
         str(polished_tmp),
     ])
-
     try:
+        from backend.services.supabase_backup import set_backup_paused
+        set_backup_paused(True)
         ff_proc = await asyncio.to_thread(
             subprocess.run, cmd, capture_output=True, text=True, timeout=420 if is_render else 180
         )
@@ -334,6 +338,9 @@ async def polish_video_with_vex(
     except Exception as exc:
         ff_ok = False
         ff_err = str(exc)[-180:]
+    finally:
+        from backend.services.supabase_backup import set_backup_paused
+        set_backup_paused(False)
 
     final_mp4 = polished_tmp
     if ff_ok and final_mp4.exists() and final_mp4.stat().st_size > 10_000:

@@ -129,6 +129,18 @@ from backend.services.youtube_publisher import (
 async def lifespan(_app: FastAPI):
     await asyncio.to_thread(restore_studio_state_from_supabase)
     init_db()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE projects
+            SET status = 'rejected',
+                rejection_reason = 'Interrupted by server restart',
+                stage_detail = 'Interrupted by server restart — please generate again.',
+                updated_at = ?
+            WHERE status IN ('scouting', 'voice', 'matching', 'editing')
+            """,
+            (utc_now(),),
+        )
     initialize_connector_store()
     try:
         retag_pack_minecraft_taxonomy()

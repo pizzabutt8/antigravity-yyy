@@ -195,7 +195,7 @@ async def compose_parkour_short(
     work_dir.mkdir(parents=True, exist_ok=True)
 
     is_render = bool(os.getenv("RENDER") or os.getenv("PUBLIC_BASE_URL"))
-    out_w, out_h = (720, 1280) if is_render else (1080, 1920)
+    out_w, out_h = (540, 960) if is_render else (1080, 1920)
     target_fps = 24 if is_render else 30
 
     gp = _pick_gameplay_asset()
@@ -259,55 +259,111 @@ async def compose_parkour_short(
         concat_lines.append(f"file '{last_png}'")
     concat_file.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
-    # Fast input seek (-ss before -i); only loop if gameplay clip is shorter than target Short
-    cmd = [FFMPEG_BIN, "-y"]
-    if gp_dur > 0 and gp_dur < total_duration + 0.5:
-        cmd.extend(["-stream_loop", "-1"])
-    elif start_offset > 0:
-        cmd.extend(["-ss", f"{start_offset:.2f}"])
-    cmd.extend(["-i", str(gp_path)])
-
-    cmd.extend(["-i", str(audio_path)])  # input 1 = voiceover audio
-    cmd.extend(["-f", "concat", "-safe", "0", "-i", str(concat_file)])  # input 2 = timed beat overlays
-
-    filter_graph = (
-        f"[0:v]trim=duration={total_duration:.3f},setpts=PTS-STARTPTS,"
-        f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1,fps={target_fps},"
-        f"eq=brightness=-0.03:contrast=1.05:saturation=1.10[bg];"
-        f"[2:v]fps={target_fps},format=rgba[ov];"
-        f"[bg][ov]overlay=0:0:shortest=1,vignette=angle=PI/7,fade=t=in:st=0:d=0.12[vfinal];"
-        f"[1:a]volume=1.12[aout]"
-    )
-
-    cmd.extend([
-        "-filter_complex", filter_graph,
-        "-map", "[vfinal]",
-        "-map", "[aout]",
-        "-t", f"{total_duration:.3f}",
-        "-c:v", "libx264",
-        "-preset", "ultrafast" if is_render else "superfast",
-        "-threads", "1" if is_render else "0",
-        "-x264-params", "rc-lookahead=8:ref=1:bframes=0" if is_render else "ref=2",
-        "-maxrate", "2500k",
-        "-bufsize", "2500k",
-        "-g", "24",
-        "-crf", "23" if is_render else "20",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-b:a", "128k" if is_render else "192k",
-        "-movflags", "+faststart",
-        str(out_mp4),
-    ])
-
     import gc
-    gc.collect()
-    print(f"[Mika] Starting FFmpeg composite ({out_w}x{out_h}@{target_fps}fps, gp={Path(gp_path).name})...", flush=True)
+    from backend.services.supabase_backup import set_backup_paused
 
-    ff_proc = await asyncio.to_thread(
-        subprocess.run, cmd, capture_output=True, text=True, timeout=480 if is_render else 240
-    )
-    if ff_proc.returncode != 0 or not out_mp4.exists():
-        raise RuntimeError(f"FFmpeg render failed: {ff_proc.stderr[-500:]}")
+    gc.collect()
+    set_backup_paused(True)
+    bg_clip = work_dir / f"{project_id}_bg.mp4"
+    try:
+        # On Render Free tier (512 MB RAM), pre-scale/trim the raw parkour input in an isolated pass
+        # so 1080p/4K H.264 decoder buffers are freed before loading the PNG overlay sequence.
+        use_precut_bg = False
+        if is_render:
+            pre_cmd = [FFMPEG_BIN, "-y", "-nostats", "-loglevel", "error", "-threads", "1"]
+            if gp_dur > 0 and gp_dur < total_duration + 0.5:
+                pre_cmd.extend(["-stream_loop", "-1"])
+            elif start_offset > 0:
+                pre_cmd.extend(["-ss", f"{start_offset:.2f}"])
+            pre_cmd.extend([
+                "-i", str(gp_path),
+                "-t", f"{total_duration:.3f}",
+                "-vf", f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1,fps={target_fps}",
+                "-filter_threads", "1",
+                "-an",
+                "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1",
+                "-x264-params", "rc-lookahead=2:ref=1:bframes=0",
+                "-crf", "24", "-pix_fmt", "yuv420p",
+                str(bg_clip),
+            ])
+            print(f"[Mika] Step 1/2: Pre-scaling parkour clip ({out_w}x{out_h}@{target_fps}fps, gp={Path(gp_path).name})...", flush=True)
+            pre_proc = await asyncio.to_thread(
+                subprocess.run, pre_cmd, capture_output=True, text=True, timeout=300
+            )
+            if pre_proc.returncode == 0 and bg_clip.exists() and bg_clip.stat().st_size > 10_000:
+                use_precut_bg = True
+            else:
+                bg_clip.unlink(missing_ok=True)
+                print(f"[Mika] Pre-scale fallback to single-pass: {pre_proc.stderr[-200:]}", flush=True)
+            gc.collect()
+
+        cmd = [FFMPEG_BIN, "-y"]
+        if is_render:
+            cmd.extend(["-nostats", "-loglevel", "error", "-filter_threads", "1", "-filter_complex_threads", "1", "-threads", "1"])
+
+        if use_precut_bg:
+            cmd.extend(["-i", str(bg_clip)])
+        else:
+            if gp_dur > 0 and gp_dur < total_duration + 0.5:
+                cmd.extend(["-stream_loop", "-1"])
+            elif start_offset > 0:
+                cmd.extend(["-ss", f"{start_offset:.2f}"])
+            cmd.extend(["-i", str(gp_path)])
+
+        if is_render:
+            cmd.extend(["-threads", "1"])
+        cmd.extend(["-i", str(audio_path)])  # input 1 = voiceover audio
+
+        if is_render:
+            cmd.extend(["-threads", "1"])
+        cmd.extend(["-f", "concat", "-safe", "0", "-i", str(concat_file)])  # input 2 = timed beat overlays
+
+        if is_render and use_precut_bg:
+            filter_graph = (
+                f"[0:v]setpts=PTS-STARTPTS[bg];"
+                f"[2:v]fps={target_fps},format=rgba[ov];"
+                f"[bg][ov]overlay=0:0:shortest=1:format=yuv420[vfinal];"
+                f"[1:a]volume=1.12[aout]"
+            )
+        else:
+            filter_graph = (
+                f"[0:v]trim=duration={total_duration:.3f},setpts=PTS-STARTPTS,"
+                f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1,fps={target_fps},"
+                f"eq=brightness=-0.03:contrast=1.05:saturation=1.10[bg];"
+                f"[2:v]fps={target_fps},format=rgba[ov];"
+                f"[bg][ov]overlay=0:0:shortest=1{'' if is_render else ',vignette=angle=PI/7,fade=t=in:st=0:d=0.12'}[vfinal];"
+                f"[1:a]volume=1.12[aout]"
+            )
+
+        cmd.extend([
+            "-filter_complex", filter_graph,
+            "-map", "[vfinal]",
+            "-map", "[aout]",
+            "-t", f"{total_duration:.3f}",
+            "-c:v", "libx264",
+            "-preset", "ultrafast" if is_render else "superfast",
+            "-threads", "1" if is_render else "0",
+            "-x264-params", "rc-lookahead=4:ref=1:bframes=0" if is_render else "ref=2",
+            "-maxrate", "1800k" if is_render else "2500k",
+            "-bufsize", "1200k" if is_render else "2500k",
+            "-g", "24",
+            "-crf", "24" if is_render else "20",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "128k" if is_render else "192k",
+            "-movflags", "+faststart",
+            str(out_mp4),
+        ])
+
+        print(f"[Mika] Step 2/2: Compositing overlays ({out_w}x{out_h}@{target_fps}fps, precut={use_precut_bg})...", flush=True)
+        ff_proc = await asyncio.to_thread(
+            subprocess.run, cmd, capture_output=True, text=True, timeout=480 if is_render else 240
+        )
+        if ff_proc.returncode != 0 or not out_mp4.exists():
+            raise RuntimeError(f"FFmpeg render failed: {ff_proc.stderr[-500:]}")
+    finally:
+        bg_clip.unlink(missing_ok=True)
+        set_backup_paused(False)
 
     if on_progress:
         await on_progress(90, "Generating Gallery preview thumbnail...")

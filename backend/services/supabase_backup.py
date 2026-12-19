@@ -33,6 +33,15 @@ _LAST_DB_FP = ""
 _SYNCED_FILES: dict[str, tuple[int, int]] = {}
 _STOP_EVENT: asyncio.Event | None = None
 _TASK: asyncio.Task | None = None
+_PAUSE_DEPTH = 0
+
+
+def set_backup_paused(paused: bool) -> None:
+    global _PAUSE_DEPTH
+    if paused:
+        _PAUSE_DEPTH += 1
+    else:
+        _PAUSE_DEPTH = max(0, _PAUSE_DEPTH - 1)
 
 
 def _supabase_creds() -> tuple[str, str] | None:
@@ -415,7 +424,8 @@ async def _backup_loop() -> None:
         try:
             await asyncio.wait_for(_STOP_EVENT.wait(), timeout=25.0)
         except asyncio.TimeoutError:
-            await asyncio.to_thread(sync_studio_state_to_supabase, False)
+            if _PAUSE_DEPTH == 0:
+                await asyncio.to_thread(sync_studio_state_to_supabase, False)
 
 
 def start_studio_backup_loop() -> None:
