@@ -196,9 +196,9 @@ async def compose_parkour_short(
     work_dir = TEMP_DIR / project_id
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    is_render = bool(os.getenv("RENDER") or os.getenv("PUBLIC_BASE_URL"))
-    out_w, out_h = (540, 960) if is_render else (1080, 1920)
-    target_fps = 24 if is_render else 30
+    low_mem = os.getenv("LOW_MEMORY_MODE") == "1"
+    out_w, out_h = (540, 960) if low_mem else (1080, 1920)
+    target_fps = 24 if low_mem else 30
 
     gp = _pick_gameplay_asset()
     gp_path: Path | None = None

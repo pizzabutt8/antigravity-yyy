@@ -36,9 +36,7 @@ _LAST_FLOW_REDIRECT: str = "http://localhost:8000/api/connectors/youtube/oauth/c
 
 def _youtube_oauth_redirect_uri(configured_uri: str) -> str:
     """Prefer the public deployment URL over a localhost URI saved on the connector."""
-    public_base_url = (
-        os.getenv("PUBLIC_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or ""
-    ).strip().rstrip("/")
+    public_base_url = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
     if not public_base_url:
         return configured_uri or _LAST_FLOW_REDIRECT
 
@@ -46,7 +44,7 @@ def _youtube_oauth_redirect_uri(configured_uri: str) -> str:
 
     parsed = urlsplit(public_base_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.path or parsed.query or parsed.fragment:
-        raise ValueError("PUBLIC_BASE_URL must be an origin such as https://example.onrender.com.")
+        raise ValueError("PUBLIC_BASE_URL must be an origin such as https://lapemint-api.your-subdomain.workers.dev.")
     return f"{public_base_url}/api/connectors/youtube/oauth/callback"
 
 

@@ -1,0 +1,18 @@
+name = "lapemint-cloud-api"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+GITHUB_REPO = "pizzabutt8/antigravity-yyy"
+GITHUB_WORKFLOW_FILE = "lapemint-cloud-worker.yml"
+GITHUB_REF = "main"
+DEFAULT_TIMEZONE = "Asia/Kolkata"
+# Comma-separated allowed frontend origins (add your Cloudflare Pages URL here)
+ALLOWED_ORIGINS = "https://lapemint.pages.dev,http://localhost:5173,http://127.0.0.1:5173"
+
+# Required secrets (set with `npx wrangler secret put <NAME>` or Cloudflare Dashboard):
+#   SUPABASE_URL
+#   SUPABASE_SECRET_KEY
+#   GITHUB_DISPATCH_TOKEN  (fine-grained PAT with Actions: Read & Write on pizzabutt8/antigravity-yyy)
+# Optional secrets:
+#   ADMIN_API_TOKEN        (if set, mutating endpoints require Authorization: Bearer <token>)

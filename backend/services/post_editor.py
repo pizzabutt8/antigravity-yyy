@@ -233,9 +233,9 @@ async def polish_video_with_vex(
     polished_tmp.parent.mkdir(parents=True, exist_ok=True)
     out_thumb = RENDERS_DIR / f"{project_id}_thumb.jpg"
 
-    is_render = bool(os.getenv("RENDER") or os.getenv("PUBLIC_BASE_URL"))
+    low_mem = os.getenv("LOW_MEMORY_MODE") == "1"
     cmd: list[str] = [FFMPEG_BIN, "-y"]
-    if is_render:
+    if low_mem:
         cmd.extend(["-nostats", "-loglevel", "error", "-filter_threads", "1", "-filter_complex_threads", "1", "-threads", "1"])
     cmd.extend(["-i", str(raw_video_path)])
     sfx_order = ["pop", "whoosh", "boom", "chime"]
@@ -446,9 +446,9 @@ async def apply_final_video_speed(project_id: str, target_speed: float) -> dict[
                 "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "21", "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart", str(tmp_out),
             ])
-        is_render = bool(os.getenv("RENDER") or os.getenv("PUBLIC_BASE_URL"))
+        low_mem = os.getenv("LOW_MEMORY_MODE") == "1"
         proc = await asyncio.to_thread(
-            subprocess.run, cmd, capture_output=True, text=True, timeout=420 if is_render else 180
+            subprocess.run, cmd, capture_output=True, text=True, timeout=420 if low_mem else 240
         )
         if proc.returncode != 0 or not tmp_out.exists():
             tmp_out.unlink(missing_ok=True)
