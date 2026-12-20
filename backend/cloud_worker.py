@@ -226,6 +226,25 @@ async def process_due_jobs(worker_id: str, max_jobs: int = 3, dry_run: bool = Fa
         summary["enqueued_daily"] = enqueued["id"]
 
     if dry_run:
+        await asyncio.to_thread(restore_media_files_sync)
+        from backend.services.cloud_image_packs import sync_cloud_image_packs_to_sqlite
+        pack_sync = await asyncio.to_thread(sync_cloud_image_packs_to_sqlite)
+        summary["image_pack_sync"] = pack_sync
+        with get_conn() as conn:
+            total_assets = conn.execute("SELECT COUNT(*) FROM image_assets").fetchone()[0]
+            cloud_assets = conn.execute(
+                "SELECT COUNT(*) FROM image_assets WHERE analysis_source = 'cloud_heuristic'"
+            ).fetchone()[0]
+            enabled_assets = conn.execute(
+                """
+                SELECT COUNT(*) FROM image_assets a
+                LEFT JOIN image_packs p ON p.id = a.pack_id
+                WHERE COALESCE(p.status, 'ready') != 'disabled'
+                """
+            ).fetchone()[0]
+        summary["image_assets_total"] = total_assets
+        summary["image_assets_cloud"] = cloud_assets
+        summary["image_assets_enabled_for_render"] = enabled_assets
         print(f"[cloud_worker] dry-run complete: {json.dumps(summary)}", flush=True)
         return summary
 
