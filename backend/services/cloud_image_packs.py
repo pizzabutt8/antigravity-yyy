@@ -113,10 +113,9 @@ def sync_cloud_image_packs_to_sqlite() -> dict[str, Any]:
                 thumb_path, w, h, is_trans = "", 0, 0, 0
             meta = _heuristic_metadata(local_path, IMAGE_PACK_DIR / "cloud_packs" / pid)
             mc_meta = classify_minecraft_image_meta(
-                meta.get("caption", ""),
-                meta.get("keywords", []),
-                local_path.name,
-                pack_name=str((pack_map.get(pid) or {}).get("name") or ""),
+                caption=str(meta.get("caption", "")),
+                file_name=local_path.name,
+                keywords=list(meta.get("keywords", [])),
             )
             asset_id = str(a.get("id") or f"cimg_{file_hash[:12]}")
             conn.execute(
