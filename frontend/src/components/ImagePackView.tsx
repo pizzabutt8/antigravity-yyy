@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { FolderOpen, Search, Sparkles, Upload } from 'lucide-react';
 import { api } from '../api';
 import { ImageAsset, ImagePack } from '../types';
+import { CloudImagePackLibrary } from './CloudImagePackLibrary';
 
 const EMOTIONS = [
   { id: '', label: 'All Emotions' },
@@ -126,6 +127,7 @@ export const ImagePackView: React.FC = () => {
 
   return (
     <div className="p-5 max-w-7xl mx-auto space-y-5">
+      <CloudImagePackLibrary />
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-xl font-extrabold text-white">Images Package Library</h2>

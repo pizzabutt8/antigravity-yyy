@@ -169,6 +169,8 @@ async def _execute_daily_short_job(job: dict[str, Any], worker_id: str) -> dict[
 
     # Ensure media assets are restored locally before rendering
     await asyncio.to_thread(restore_media_files_sync)
+    from backend.services.cloud_image_packs import sync_cloud_image_packs_to_sqlite
+    await asyncio.to_thread(sync_cloud_image_packs_to_sqlite)
 
     category = str(job.get("category") or "Minecraft Mysteries")
     auto_pub = bool(job.get("auto_publish"))

@@ -155,7 +155,13 @@ async def match_images_to_beats(
             pass
 
     with get_conn() as conn:
-        rows = conn.execute("SELECT * FROM image_assets").fetchall()
+        rows = conn.execute(
+            """
+            SELECT a.* FROM image_assets a
+            LEFT JOIN image_packs p ON p.id = a.pack_id
+            WHERE COALESCE(p.status, 'ready') != 'disabled'
+            """
+        ).fetchall()
 
     all_images = []
     for r in rows:

@@ -283,6 +283,52 @@ export const api = {
   cancelCloudJob: (jobId: string) => req<any>(`/api/cloud-jobs/${jobId}/cancel`, { method: 'POST' }),
   runDueCloudJobs: () => req<any>('/api/cloud-jobs/run-due', { method: 'POST' }),
 
+  // Persistent Cloud Image Pack Library (Supabase Storage bucket: studio-state)
+  getCloudImagePacks: () =>
+    req<{
+      bucket: string;
+      storage_prefix: string;
+      tables_ready: boolean;
+      packs: any[];
+      legacy_packs: any[];
+      legacy_image_count: number;
+    }>('/api/cloud-image-packs'),
+  createCloudImagePack: (data: { name: string; description?: string; category?: string }) =>
+    req<any>('/api/cloud-image-packs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    }),
+  updateCloudImagePack: (
+    packId: string,
+    data: { name?: string; description?: string; category?: string; enabled?: boolean }
+  ) =>
+    req<any>(`/api/cloud-image-packs/${encodeURIComponent(packId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    }),
+  deleteCloudImagePack: (packId: string) =>
+    req<any>(`/api/cloud-image-packs/${encodeURIComponent(packId)}`, { method: 'DELETE' }),
+  uploadCloudImageFile: async (packId: string, file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch(`${BASE}/api/cloud-image-packs/${encodeURIComponent(packId)}/upload`, {
+      method: 'POST',
+      body: fd,
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || `Upload failed (${res.status})`);
+    return body;
+  },
+  deleteCloudImageAsset: (packId: string, imageId: string) =>
+    req<any>(
+      `/api/cloud-image-packs/${encodeURIComponent(packId)}/images/${encodeURIComponent(imageId)}`,
+      { method: 'DELETE' }
+    ),
+  cloudImagePreviewUrl: (storageKey: string) =>
+    `${BASE}/api/cloud-image-packs/file?key=${encodeURIComponent(storageKey)}`,
+
   // Expert HR & Persistent Skill Memories (Mira)
   getHrOverview: () => req<{ agents: any[] }>('/api/hr/overview'),
   runHrInspection: () => req<any>('/api/hr/inspect', { method: 'POST' }),
