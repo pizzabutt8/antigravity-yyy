@@ -249,7 +249,7 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS schedule_config (
                 id TEXT PRIMARY KEY,
                 enabled INTEGER NOT NULL DEFAULT 0,
-                daily_time_local TEXT NOT NULL DEFAULT '19:40',
+                daily_time_local TEXT NOT NULL DEFAULT '19:50',
                 timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
                 privacy_status TEXT NOT NULL DEFAULT 'public',
                 auto_approve_scripts INTEGER NOT NULL DEFAULT 1,
@@ -641,7 +641,7 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
         INSERT OR IGNORE INTO schedule_config (id, enabled, daily_time_local, timezone, updated_at)
-        VALUES ('daily', 1, '19:40', 'Asia/Kolkata', ?)
+        VALUES ('daily', 1, '19:50', 'Asia/Kolkata', ?)
         """,
         (now,),
     )

@@ -5,7 +5,7 @@
 create table if not exists public.cloud_schedule_config (
     id text primary key default 'daily',
     enabled boolean not null default true,
-    daily_time_local text not null default '19:40',
+    daily_time_local text not null default '19:50',
     timezone text not null default 'Asia/Kolkata',
     privacy_status text not null default 'public',
     auto_approve_scripts boolean not null default true,
@@ -17,12 +17,12 @@ create table if not exists public.cloud_schedule_config (
     updated_at timestamptz not null default now()
 );
 
--- Seed / update daily schedule to 19:40 IST (Asia/Kolkata)
+-- Seed / update daily schedule to 19:50 IST (Asia/Kolkata)
 insert into public.cloud_schedule_config (id, enabled, daily_time_local, timezone, privacy_status, auto_approve_scripts, auto_publish, updated_at)
-values ('daily', true, '19:40', 'Asia/Kolkata', 'public', true, true, now())
+values ('daily', true, '19:50', 'Asia/Kolkata', 'public', true, true, now())
 on conflict (id) do update
 set enabled = true,
-    daily_time_local = '19:40',
+    daily_time_local = '19:50',
     timezone = 'Asia/Kolkata',
     auto_publish = true,
     updated_at = now();

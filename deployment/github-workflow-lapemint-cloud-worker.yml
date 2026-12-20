@@ -5,7 +5,7 @@ name: Lapemint Cloud Scheduler Worker
 on:
   schedule:
     - cron: '*/10 * * * *'
-    - cron: '10 14 * * *'  # 19:40 IST (Asia/Kolkata) daily Short automation & upload
+    - cron: '20 14 * * *'  # 19:50 IST (Asia/Kolkata) daily Short automation & upload
   workflow_dispatch:
     inputs:
       dry_run:
