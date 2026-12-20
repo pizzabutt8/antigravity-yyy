@@ -313,16 +313,16 @@ async def polish_video_with_vex(
     else:
         cmd.extend([
             "-c:v", "libx264",
-            "-preset", "ultrafast" if is_render else "superfast",
-            "-threads", "1" if is_render else "0",
-            "-crf", "22" if is_render else "19",
+            "-preset", "ultrafast" if low_mem else "superfast",
+            "-threads", "1" if low_mem else "0",
+            "-crf", "22" if low_mem else "19",
             "-pix_fmt", "yuv420p",
         ])
     cmd.extend([
         "-c:a",
         "aac",
         "-b:a",
-        "128k" if is_render else "192k",
+        "128k" if low_mem else "192k",
         "-movflags",
         "+faststart",
         str(polished_tmp),
@@ -331,7 +331,7 @@ async def polish_video_with_vex(
         from backend.services.supabase_backup import set_backup_paused
         set_backup_paused(True)
         ff_proc = await asyncio.to_thread(
-            subprocess.run, cmd, capture_output=True, text=True, timeout=420 if is_render else 180
+            subprocess.run, cmd, capture_output=True, text=True, timeout=420 if low_mem else 180
         )
         ff_ok = ff_proc.returncode == 0
         ff_err = ff_proc.stderr[-180:]

@@ -261,7 +261,7 @@ async def compose_parkour_short(
         [PYTHON_BIN, str(renderer_script), str(manifest_file), str(out_w), str(out_h)],
         capture_output=True,
         text=True,
-        timeout=300 if is_render else 120,
+        timeout=300 if low_mem else 120,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Overlay renderer failed: {proc.stderr[:400]}")
@@ -302,7 +302,7 @@ async def compose_parkour_short(
         # On Render Free tier (512 MB RAM), pre-scale/trim the raw parkour input in an isolated pass
         # so 1080p/4K H.264 decoder buffers are freed before loading the PNG overlay sequence.
         use_precut_bg = False
-        if is_render:
+        if low_mem:
             pre_cmd = [FFMPEG_BIN, "-y", "-nostats", "-loglevel", "error", "-threads", "1"]
             if gp_dur > 0 and gp_dur < total_duration + 0.5:
                 pre_cmd.extend(["-stream_loop", "-1"])
@@ -331,7 +331,7 @@ async def compose_parkour_short(
             gc.collect()
 
         cmd = [FFMPEG_BIN, "-y"]
-        if is_render:
+        if low_mem:
             cmd.extend(["-nostats", "-loglevel", "error", "-filter_threads", "1", "-filter_complex_threads", "1", "-threads", "1"])
 
         if use_precut_bg:
@@ -343,15 +343,15 @@ async def compose_parkour_short(
                 cmd.extend(["-ss", f"{start_offset:.2f}"])
             cmd.extend(["-i", str(gp_path)])
 
-        if is_render:
+        if low_mem:
             cmd.extend(["-threads", "1"])
         cmd.extend(["-i", str(audio_path)])  # input 1 = voiceover audio
 
-        if is_render:
+        if low_mem:
             cmd.extend(["-threads", "1"])
         cmd.extend(["-f", "concat", "-safe", "0", "-i", str(concat_file)])  # input 2 = timed beat overlays
 
-        if is_render and use_precut_bg:
+        if low_mem and use_precut_bg:
             filter_graph = (
                 f"[0:v]setpts=PTS-STARTPTS[bg];"
                 f"[2:v]fps={target_fps},format=rgba[ov];"
@@ -364,7 +364,7 @@ async def compose_parkour_short(
                 f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1,fps={target_fps},"
                 f"eq=brightness=-0.03:contrast=1.05:saturation=1.10[bg];"
                 f"[2:v]fps={target_fps},format=rgba[ov];"
-                f"[bg][ov]overlay=0:0:shortest=1{'' if is_render else ',vignette=angle=PI/7,fade=t=in:st=0:d=0.12'}[vfinal];"
+                f"[bg][ov]overlay=0:0:shortest=1{'' if low_mem else ',vignette=angle=PI/7,fade=t=in:st=0:d=0.12'}[vfinal];"
                 f"[1:a]volume=1.12[aout]"
             )
 
@@ -374,23 +374,23 @@ async def compose_parkour_short(
             "-map", "[aout]",
             "-t", f"{total_duration:.3f}",
             "-c:v", "libx264",
-            "-preset", "ultrafast" if is_render else "superfast",
-            "-threads", "1" if is_render else "0",
-            "-x264-params", "rc-lookahead=4:ref=1:bframes=0" if is_render else "ref=2",
-            "-maxrate", "1800k" if is_render else "2500k",
-            "-bufsize", "1200k" if is_render else "2500k",
+            "-preset", "ultrafast" if low_mem else "superfast",
+            "-threads", "1" if low_mem else "0",
+            "-x264-params", "rc-lookahead=4:ref=1:bframes=0" if low_mem else "ref=2",
+            "-maxrate", "1800k" if low_mem else "2500k",
+            "-bufsize", "1200k" if low_mem else "2500k",
             "-g", "24",
-            "-crf", "24" if is_render else "20",
+            "-crf", "24" if low_mem else "20",
             "-pix_fmt", "yuv420p",
             "-c:a", "aac",
-            "-b:a", "128k" if is_render else "192k",
+            "-b:a", "128k" if low_mem else "192k",
             "-movflags", "+faststart",
             str(out_mp4),
         ])
 
         print(f"[Mika] Step 2/2: Compositing overlays ({out_w}x{out_h}@{target_fps}fps, precut={use_precut_bg})...", flush=True)
         ff_proc = await asyncio.to_thread(
-            subprocess.run, cmd, capture_output=True, text=True, timeout=480 if is_render else 240
+            subprocess.run, cmd, capture_output=True, text=True, timeout=480 if low_mem else 240
         )
         if ff_proc.returncode != 0 or not out_mp4.exists():
             raise RuntimeError(f"FFmpeg render failed: {ff_proc.stderr[-500:]}")
