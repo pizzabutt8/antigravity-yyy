@@ -1232,6 +1232,106 @@ async def api_update_schedule(body: ScheduleUpdateReq):
     return sync_daily_scheduler()
 
 
+# --- Persistent Cloud Scheduled Uploads & Worker Queue ---
+@app.get("/api/cloud-jobs")
+async def api_list_cloud_jobs(limit: int = 50):
+    from backend.services.cloud_scheduler import list_scheduled_jobs
+    return await asyncio.to_thread(list_scheduled_jobs, limit)
+
+
+class ScheduleProjectJobReq(BaseModel):
+    project_id: str
+    scheduled_for_local: str
+    timezone: str = "Asia/Kolkata"
+    privacy_status: str = "public"
+    auto_publish: bool = True
+    title: str = ""
+    description: str = ""
+    tags: list[str] = []
+
+
+@app.post("/api/cloud-jobs/schedule-project")
+async def api_schedule_project_job(body: ScheduleProjectJobReq):
+    from backend.services.cloud_scheduler import create_scheduled_job, upload_render_for_cloud_worker
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM projects WHERE id = ?", (body.project_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Project not found")
+    proj = dict(row)
+    if proj.get("youtube_video_id"):
+        raise HTTPException(status_code=409, detail="This project has already been published to YouTube.")
+
+    video_path = Path(proj.get("video_path") or "")
+    if not video_path.exists():
+        raise HTTPException(status_code=400, detail="Rendered MP4 does not exist on disk yet for this project.")
+
+    try:
+        storage_key = await asyncio.to_thread(upload_render_for_cloud_worker, body.project_id, video_path)
+    except Exception:
+        storage_key = ""
+
+    script_obj = {}
+    try:
+        script_obj = json.loads(proj.get("script_json") or "{}")
+    except Exception:
+        pass
+    title = body.title.strip() or script_obj.get("title_hindi") or proj.get("title") or "Lapemint Short"
+    desc = body.description.strip() or script_obj.get("description_hindi") or f"{title} #shorts"
+    tags = body.tags if body.tags else (script_obj.get("tags") or ["shorts", "hindi", "minecraft"])
+
+    try:
+        job = await asyncio.to_thread(
+            create_scheduled_job,
+            job_type="publish_project",
+            scheduled_for_iso=body.scheduled_for_local,
+            timezone_name=body.timezone or "Asia/Kolkata",
+            project_id=body.project_id,
+            title=title,
+            description=desc,
+            tags=tags,
+            category=proj.get("category") or "Minecraft Mysteries",
+            privacy_status=body.privacy_status,
+            auto_publish=body.auto_publish,
+            video_storage_key=storage_key,
+            video_local_path=str(video_path),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE projects SET publish_status = 'scheduled', scheduled_for = ?, updated_at = ? WHERE id = ?",
+            (job["scheduled_for"], utc_now(), body.project_id),
+        )
+    log_activity("Atlas", f'Queued cloud upload "{title}" for {job["scheduled_for"]} ({job["timezone"]})', project_id=body.project_id)
+    return job
+
+
+@app.post("/api/cloud-jobs/{job_id}/retry")
+async def api_retry_cloud_job(job_id: str):
+    from backend.services.cloud_scheduler import retry_job_now
+    try:
+        return await asyncio.to_thread(retry_job_now, job_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/cloud-jobs/{job_id}/cancel")
+async def api_cancel_cloud_job(job_id: str):
+    from backend.services.cloud_scheduler import cancel_job
+    try:
+        return await asyncio.to_thread(cancel_job, job_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/cloud-jobs/run-due")
+async def api_run_due_cloud_jobs():
+    from backend.cloud_worker import _make_worker_id, process_due_jobs
+    return await process_due_jobs(worker_id=_make_worker_id("api-manual"), max_jobs=3, dry_run=False)
+
+
 # --- Serve Built React Frontend ---
 if FRONTEND_DIST_DIR.exists():
     assets_dir = FRONTEND_DIST_DIR / "assets"

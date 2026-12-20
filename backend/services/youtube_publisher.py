@@ -299,6 +299,17 @@ async def publish_project_to_youtube(
     if not row:
         raise ValueError("Project not found")
     proj = dict(row)
+    # Duplicate-upload prevention: never upload the same project twice if YouTube already confirmed it
+    if proj.get("youtube_video_id"):
+        existing_id = str(proj["youtube_video_id"])
+        existing_url = str(proj.get("youtube_url") or f"https://www.youtube.com/shorts/{existing_id}")
+        return {
+            "youtube_video_id": existing_id,
+            "youtube_url": existing_url,
+            "privacy_status": privacy_status,
+            "publish_at": proj.get("scheduled_for") or publish_at_iso,
+            "duplicate_prevented": True,
+        }
     video_path = Path(proj.get("video_path") or "")
     if not video_path.exists():
         raise FileNotFoundError("Rendered MP4 does not exist on disk.")

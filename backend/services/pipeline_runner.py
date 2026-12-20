@@ -606,6 +606,11 @@ def sync_daily_scheduler() -> dict[str, Any]:
         conn.execute("UPDATE schedule_config SET next_run_at = ? WHERE id = 'daily'", (next_run,))
     cfg["next_run_at"] = next_run
     cfg["categories"] = json.loads(cfg.pop("categories_json") or "[]")
+    try:
+        from backend.services.cloud_scheduler import sync_config_to_cloud
+        sync_config_to_cloud(cfg)
+    except Exception:
+        pass
     return cfg
 
 

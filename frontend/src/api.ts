@@ -254,7 +254,7 @@ export const api = {
       body: JSON.stringify({ category, count }),
     }),
 
-  // Schedule
+  // Schedule & Cloud Scheduler Queue
   getSchedule: () => req<any>('/api/schedule'),
   saveSchedule: (data: Record<string, any>) =>
     req<any>('/api/schedule', {
@@ -262,6 +262,26 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
     }),
+  getCloudJobs: (limit = 50) =>
+    req<{ backend: string; timezone: string; jobs: any[]; runs: any[] }>(`/api/cloud-jobs?limit=${limit}`),
+  scheduleProjectCloudJob: (payload: {
+    project_id: string;
+    scheduled_for_local: string;
+    timezone?: string;
+    privacy_status?: string;
+    auto_publish?: boolean;
+    title?: string;
+    description?: string;
+    tags?: string[];
+  }) =>
+    req<any>('/api/cloud-jobs/schedule-project', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  retryCloudJob: (jobId: string) => req<any>(`/api/cloud-jobs/${jobId}/retry`, { method: 'POST' }),
+  cancelCloudJob: (jobId: string) => req<any>(`/api/cloud-jobs/${jobId}/cancel`, { method: 'POST' }),
+  runDueCloudJobs: () => req<any>('/api/cloud-jobs/run-due', { method: 'POST' }),
 
   // Expert HR & Persistent Skill Memories (Mira)
   getHrOverview: () => req<{ agents: any[] }>('/api/hr/overview'),

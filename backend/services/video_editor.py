@@ -202,6 +202,7 @@ async def compose_parkour_short(
 
     gp = _pick_gameplay_asset()
     gp_path: Path | None = None
+    cleanup_temp_gp = False
     if gp:
         cand = Path(gp["file_path"])
         if not cand.exists():
@@ -211,6 +212,24 @@ async def compose_parkour_short(
             gp_path = cand
             gp_dur = float(gp.get("duration_sec") or 0.0)
             gameplay_id = gp["id"]
+    if gp_path is None and os.getenv("GITHUB_ACTIONS") == "true":
+        # On high-memory GitHub Actions runners (16 GB RAM, 14 GB SSD), optionally pull 1 clip from Drive
+        try:
+            with get_conn() as conn:
+                d_row = conn.execute(
+                    "SELECT * FROM gameplay_assets WHERE source_type = 'google_drive' AND is_active = 1 LIMIT 1"
+                ).fetchone()
+            if d_row:
+                from backend.services.google_drive import download_gameplay_video
+                gp_asset = dict(d_row)
+                dl_path = await asyncio.to_thread(download_gameplay_video, gp_asset)
+                if dl_path and dl_path.exists():
+                    gp_path = dl_path
+                    gp_dur = float(gp_asset.get("duration_sec") or 0.0)
+                    gameplay_id = gp_asset["id"]
+                    cleanup_temp_gp = True
+        except Exception as exc:
+            log_activity(worker_name, f"Drive clip unavailable on cloud worker: {exc}", level="warn")
     if gp_path is None:
         gp_path = await asyncio.to_thread(_ensure_demo_parkour_fallback)
         gp_dur = 6.0
@@ -377,6 +396,8 @@ async def compose_parkour_short(
             raise RuntimeError(f"FFmpeg render failed: {ff_proc.stderr[-500:]}")
     finally:
         bg_clip.unlink(missing_ok=True)
+        if cleanup_temp_gp and gp_path is not None:
+            gp_path.unlink(missing_ok=True)
         set_backup_paused(False)
 
     if on_progress:

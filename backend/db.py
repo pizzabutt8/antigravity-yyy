@@ -260,6 +260,52 @@ def init_db() -> None:
                 next_run_at TEXT,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS cloud_scheduled_jobs (
+                id TEXT PRIMARY KEY,
+                idempotency_key TEXT NOT NULL UNIQUE,
+                job_type TEXT NOT NULL,
+                project_id TEXT DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                category TEXT NOT NULL DEFAULT 'Minecraft Mysteries',
+                privacy_status TEXT NOT NULL DEFAULT 'public',
+                auto_publish INTEGER NOT NULL DEFAULT 0,
+                video_storage_key TEXT NOT NULL DEFAULT '',
+                video_local_path TEXT NOT NULL DEFAULT '',
+                timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+                scheduled_for TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'scheduled',
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 4,
+                next_retry_at TEXT,
+                is_permanent_error INTEGER NOT NULL DEFAULT 0,
+                error_code TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT '',
+                youtube_video_id TEXT NOT NULL DEFAULT '',
+                youtube_url TEXT NOT NULL DEFAULT '',
+                locked_by TEXT NOT NULL DEFAULT '',
+                locked_at TEXT,
+                lease_expires_at TEXT,
+                completed_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS cloud_job_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                worker_id TEXT NOT NULL,
+                attempt_number INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                message TEXT NOT NULL DEFAULT '',
+                error_code TEXT NOT NULL DEFAULT '',
+                youtube_video_id TEXT NOT NULL DEFAULT '',
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                FOREIGN KEY (job_id) REFERENCES cloud_scheduled_jobs(id) ON DELETE CASCADE
+            );
             """
         )
         _ensure_schema_migrations(conn)
