@@ -84,7 +84,7 @@ def compute_next_daily_run(
         ref_utc = ref_utc.replace(tzinfo=timezone.utc)
     ref_local = ref_utc.astimezone(tz)
 
-    hh, mm = [int(x) for x in (daily_time_local or "19:00").strip().split(":")[:2]]
+    hh, mm = [int(x) for x in (daily_time_local or "19:40").strip().split(":")[:2]]
     hh = max(0, min(23, hh))
     mm = max(0, min(59, mm))
 
@@ -202,7 +202,7 @@ def sync_config_to_cloud(cfg: dict[str, Any]) -> bool:
     payload = {
         "id": "daily",
         "enabled": bool(cfg.get("enabled")),
-        "daily_time_local": str(cfg.get("daily_time_local") or "19:00"),
+        "daily_time_local": str(cfg.get("daily_time_local") or "19:40"),
         "timezone": safe_zoneinfo(cfg.get("timezone"))[0],
         "privacy_status": str(cfg.get("privacy_status") or "public"),
         "auto_approve_scripts": bool(cfg.get("auto_approve_scripts", True)),
@@ -358,7 +358,7 @@ def enqueue_due_daily_job(grace_hours: int = 6) -> dict[str, Any] | None:
         return None
     tz_name = safe_zoneinfo(cfg.get("timezone"))[0]
     next_dt_utc, local_date = compute_next_daily_run(
-        str(cfg.get("daily_time_local") or "19:00"),
+        str(cfg.get("daily_time_local") or "19:40"),
         tz_name,
         include_missed_grace_hours=grace_hours,
     )
