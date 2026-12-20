@@ -21,15 +21,10 @@ from backend.services.connectors import (
 logger = logging.getLogger(__name__)
 
 OMNIROUTE_BASE_URL = "https://omniroute-gateway-t6g8.onrender.com/v1"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_FALLBACK_MODELS = ("gemini-3.1-flash-lite", "gemini-flash-latest")
 
 PROVIDERS: dict[str, dict[str, str]] = {
-    "omniroute": {
-        "name": "OmniRoute AI Gateway",
-        "connector_id": "ai_provider_omniroute",
-        "key_env": "OMNIROUTE_API_KEY",
-        "base_url": OMNIROUTE_BASE_URL,
-        "kind": "openai",
-    },
     "gemini": {
         "name": "Google Gemini",
         "connector_id": "ai_provider_gemini",
@@ -56,6 +51,13 @@ PROVIDERS: dict[str, dict[str, str]] = {
         "connector_id": "ai_provider_openrouter",
         "key_env": "OPENROUTER_API_KEY",
         "base_url": "https://openrouter.ai/api/v1",
+        "kind": "openai",
+    },
+    "omniroute": {
+        "name": "OmniRoute AI Gateway (Optional Legacy)",
+        "connector_id": "ai_provider_omniroute",
+        "key_env": "OMNIROUTE_API_KEY",
+        "base_url": OMNIROUTE_BASE_URL,
         "kind": "openai",
     },
 }
@@ -112,7 +114,7 @@ def _connector(provider_id: str) -> dict[str, Any] | None:
         connector = None
     if not connector:
         env_present = bool(os.getenv(definition["key_env"], "").strip())
-        default_model = "auto/best-fast" if provider_id == "omniroute" else ""
+        default_model = DEFAULT_GEMINI_MODEL if provider_id == "gemini" else ("auto/best-fast" if provider_id == "omniroute" else "")
         connector = {
             "id": definition["connector_id"],
             "name": definition["name"],
@@ -120,7 +122,7 @@ def _connector(provider_id: str) -> dict[str, Any] | None:
             "kind": "ai_provider",
             "status": "configured" if env_present else "disconnected",
             "config": {
-                "enabled": provider_id == "omniroute",
+                "enabled": provider_id == "gemini" and env_present,
                 "priority": list(PROVIDERS).index(provider_id) + 1,
                 "model": default_model,
                 "vision_model": default_model,
@@ -207,11 +209,23 @@ def _provider_config(
             "model": config.get("text_model", ""),
             "vision_model": config.get("vision_model", ""),
         }
-    elif provider_id == "omniroute" and key:
+    elif provider_id == "gemini" and key:
+        # When GEMINI_API_KEY is supplied via environment/Actions secret, auto-enable
+        # direct Gemini API so cloud workers don't stay stuck on a disabled legacy DB seed.
+        auto_enable = True if key_source == "environment" else config.get("enabled", True)
         config = {
             **config,
-            "enabled": config.get("enabled", True),
-            "priority": config.get("priority", 1),
+            "enabled": auto_enable,
+            "priority": 1 if key_source == "environment" else config.get("priority", 1),
+            "model": str(config.get("model", "")).strip() or DEFAULT_GEMINI_MODEL,
+            "vision_model": str(config.get("vision_model", "")).strip() or DEFAULT_GEMINI_MODEL,
+        }
+    elif provider_id == "omniroute" and key:
+        # Legacy optional fallback only; never prioritized above direct Gemini API.
+        config = {
+            **config,
+            "enabled": bool(config.get("enabled", False)),
+            "priority": config.get("priority", 5),
             "model": str(config.get("model", "")).strip() or "auto/best-fast",
             "vision_model": str(config.get("vision_model", "")).strip() or "auto/best-fast",
         }
@@ -712,11 +726,16 @@ async def _generate(
     cur_prompt = prompt
     cur_sys = system_prompt
     for candidate in candidates:
-        attempts = 2 if candidate["id"] == "omniroute" else 1
-        for attempt in range(attempts):
+        models_to_try = [candidate["model"]]
+        if candidate["id"] == "gemini":
+            for fb in GEMINI_FALLBACK_MODELS:
+                if fb not in models_to_try:
+                    models_to_try.append(fb)
+        for idx_m, model_id in enumerate(models_to_try):
+            cur_candidate = {**candidate, "model": model_id} if model_id != candidate["model"] else candidate
             try:
                 return await _call_provider(
-                    candidate,
+                    cur_candidate,
                     cur_prompt,
                     system_prompt=cur_sys,
                     temperature=temperature,
@@ -724,14 +743,14 @@ async def _generate(
                     images=images,
                 )
             except ProviderRequestError as exc:
-                failures.append(f"{candidate['name']}: {exc}")
+                failures.append(f"{candidate['name']} ({model_id}): {exc}")
                 if exc.status_code == 413 or "tokens per minute" in str(exc).lower() or "request too large" in str(exc).lower():
                     comp_p, comp_s = _compact_for_tpm(cur_prompt, cur_sys)
                     if comp_p != cur_prompt or comp_s != cur_sys:
                         cur_prompt, cur_sys = comp_p, comp_s
                         try:
                             return await _call_provider(
-                                candidate,
+                                cur_candidate,
                                 cur_prompt,
                                 system_prompt=cur_sys,
                                 temperature=temperature,
@@ -739,12 +758,21 @@ async def _generate(
                                 images=images,
                             )
                         except ProviderRequestError as exc2:
-                            failures.append(f"{candidate['name']} (compacted): {exc2}")
+                            failures.append(f"{candidate['name']} ({model_id} compacted): {exc2}")
+                # Allow Gemini model fallback on 404 (deprecated) or transient 429/500/502/503/504
+                can_try_next_model = (
+                    candidate["id"] == "gemini"
+                    and idx_m + 1 < len(models_to_try)
+                    and (exc.retryable or exc.status_code == 404)
+                )
+                if can_try_next_model:
+                    if exc.status_code != 404:
+                        import asyncio as _asyncio
+                        await _asyncio.sleep(1.5)
+                    continue
                 if not exc.retryable:
                     raise
-                if attempt + 1 < attempts:
-                    import asyncio as _asyncio
-                    await _asyncio.sleep(2.0)
+                break
     raise RuntimeError("All configured AI providers are unavailable. " + " | ".join(failures))
 
 

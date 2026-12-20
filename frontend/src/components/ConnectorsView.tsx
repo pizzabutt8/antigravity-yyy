@@ -439,7 +439,7 @@ export const ConnectorsView: React.FC = () => {
 
       <div className="rounded-2xl bg-[#151b2b] border border-slate-800 p-4 space-y-4">
         <div>
-          <div className="text-sm font-extrabold text-white">Multi-provider AI Gateway (OmniRoute + Gemini + Groq + Cerebras + OpenRouter)</div>
+          <div className="text-sm font-extrabold text-white">Multi-provider AI Gateway (Gemini Primary + Groq + Cerebras + OpenRouter)</div>
           <p className="text-[11px] text-slate-400 mt-1">
             Requests stay on the backend and automatically fall back in priority order if any provider hits 503, rate limits, or quota limits.
           </p>
