@@ -58,14 +58,15 @@ jobs:
 
       - name: Checkout repository
         if: steps.precheck.outputs.should_run == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.12
         if: steps.precheck.outputs.should_run == 'true'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: 'pip'
+          cache-dependency-path: requirements.txt
 
       - name: Install FFmpeg and headless Qt libraries
         if: steps.precheck.outputs.should_run == 'true'
@@ -80,7 +81,7 @@ jobs:
 
       - name: Install Python dependencies
         if: steps.precheck.outputs.should_run == 'true'
-        run: pip install --no-cache-dir -r requirements.txt
+        run: pip install -r requirements.txt
 
       - name: Run Lapemint cloud worker (1080x1920 @ 30fps)
         if: steps.precheck.outputs.should_run == 'true'
