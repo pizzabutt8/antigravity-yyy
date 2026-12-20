@@ -172,10 +172,13 @@ async def _execute_daily_short_job(job: dict[str, Any], worker_id: str) -> dict[
 
     category = str(job.get("category") or "Minecraft Mysteries")
     auto_pub = bool(job.get("auto_publish"))
+    privacy = str(job.get("privacy_status") or "public").strip().lower()
+    publish_mode = "public" if privacy == "public" else "auto"
     res = await run_full_autonomous_cycle(
         category=category,
         auto_publish=auto_pub,
         wait_for_completion=True,
+        publish_mode=publish_mode,
     )
     project_id = str(res.get("project_id") or "")
     yt_id = ""

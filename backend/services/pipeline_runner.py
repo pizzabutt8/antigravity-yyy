@@ -104,7 +104,7 @@ def launch_production_task(project_id: str, auto_publish: bool = False) -> async
     return task
 
 
-async def run_production_stage(project_id: str, worker_name: str | None = None, auto_publish: bool = False) -> None:
+async def run_production_stage(project_id: str, worker_name: str | None = None, auto_publish: bool = False, publish_mode: str = "auto") -> None:
     """Take an approved project through Mika/Rio (Voice -> Match Images -> Edit Parkour) -> Omar -> Gallery/Publish."""
     wname = worker_name or _pick_free_worker()
     async with _WORKER_LOCKS[wname]:
@@ -279,7 +279,7 @@ async def run_production_stage(project_id: str, worker_name: str | None = None, 
                 if auto_publish:
                     yt = get_connector_with_secrets("youtube")
                     if yt and yt["_secrets"].get("oauth_token_json"):
-                        pub = await atlas_publish_approved_project(project_id, mode="auto")
+                        pub = await atlas_publish_approved_project(project_id, mode=publish_mode)
                         await dispatch_custom_webhooks("on_youtube_published", {"project_id": project_id, "title": title, **pub})
         except asyncio.CancelledError:
             _update_project(project_id, status="rejected", rejection_reason="Cancelled by user", stage_detail="Cancelled by user")
@@ -300,6 +300,7 @@ async def run_full_autonomous_cycle(
     auto_publish: bool = False,
     max_attempts: int = 4,
     wait_for_completion: bool = False,
+    publish_mode: str = "auto",
 ) -> dict[str, Any]:
     """Run Nova -> Echo -> Max (auto-retrying whenever a script is rejected) -> Pixel -> Mika/Rio -> Vex -> Omar -> Gallery."""
     from backend.db import set_setting
@@ -438,7 +439,7 @@ async def run_full_autonomous_cycle(
 
         _update_project(project_id, status="approved", stage_progress=100, stage_detail="Queued for Pixel & Mika/Rio...")
         worker = _pick_free_worker()
-        task = asyncio.create_task(run_production_stage(project_id, worker_name=worker, auto_publish=auto_publish))
+        task = asyncio.create_task(run_production_stage(project_id, worker_name=worker, auto_publish=auto_publish, publish_mode=publish_mode))
         _RUNNING_TASKS[project_id] = task
         task.add_done_callback(lambda _t: _RUNNING_TASKS.pop(project_id, None))
         if wait_for_completion:
