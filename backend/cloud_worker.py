@@ -188,6 +188,11 @@ async def _execute_daily_short_job(job: dict[str, Any], worker_id: str) -> dict[
             yt_url = str(row["youtube_url"] or "")
     if project_id:
         update_job(job_id, project_id=project_id)
+    if auto_pub and not yt_id:
+        proj_status = row["status"] if row else res.get("status")
+        raise RuntimeError(
+            f"Daily Short pipeline finished without a YouTube upload (project={project_id}, status={proj_status})."
+        )
     log_activity(
         "System",
         f"Cloud worker {worker_id} finished daily Short ({category}, project={project_id}, auto_publish={auto_pub})",
