@@ -499,7 +499,14 @@ async def api_image_preview(image_id: str, full: bool = False):
     if not row:
         raise HTTPException(status_code=404, detail="Image not found")
     thumb_cand = Path(row["thumb_path"]) if row["thumb_path"] else None
-    target = Path(row["file_path"]) if (full or not thumb_cand or not thumb_cand.exists()) else thumb_cand
+    orig_cand = Path(row["file_path"]) if row["file_path"] else None
+    target = orig_cand if (full or not thumb_cand or not thumb_cand.exists()) else thumb_cand
+    if target is None:
+        raise HTTPException(status_code=404, detail="File missing on disk")
+    if not target.exists() and orig_cand is not None:
+        from backend.services.supabase_backup import ensure_local_file_from_supabase
+        await asyncio.to_thread(ensure_local_file_from_supabase, orig_cand)
+        target = orig_cand
     if not target.exists():
         raise HTTPException(status_code=404, detail="File missing on disk")
     return FileResponse(target)
@@ -518,9 +525,15 @@ async def api_gameplay_thumb(gameplay_id: str):
 async def api_gameplay_video(gameplay_id: str, request: Request):
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM gameplay_assets WHERE id=?", (gameplay_id,)).fetchone()
-    if not row or not row["file_path"] or not Path(row["file_path"]).exists():
+    if not row or not row["file_path"]:
         raise HTTPException(status_code=404, detail="Gameplay video file not found")
-    return FileResponse(row["file_path"], media_type="video/mp4")
+    fp = Path(row["file_path"])
+    if not fp.exists():
+        from backend.services.supabase_backup import ensure_local_file_from_supabase
+        await asyncio.to_thread(ensure_local_file_from_supabase, fp)
+    if not fp.exists():
+        raise HTTPException(status_code=404, detail="Gameplay video file not found")
+    return FileResponse(fp, media_type="video/mp4")
 
 
 # --- Connectors Hub (ChatGPT-Style) ---

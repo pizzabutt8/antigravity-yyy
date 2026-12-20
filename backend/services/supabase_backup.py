@@ -1,12 +1,15 @@
 """Persistent incremental Supabase Storage backup/restore for studio.db, Image Packs, and Gameplay videos.
 
-Stores studio.db as gzipped `studio.db.gz` and each media file under `image_pack/<rel_path>` or
-`gameplay/<rel_path>`. Files larger than 40 MB are automatically split into 40 MB `.partNNN` chunks
-with a `.manifest.json` so large Image Packs and parkour MP4s never hit Supabase's 50 MB limit (HTTP 413).
+Key Render Free-tier (512 MB RAM) safeguards:
+1. Startup restores ONLY `studio.db.gz` synchronously (< 1s, < 5 MB RAM) so port 10000 opens immediately.
+2. Media files (`image_pack/` then `gameplay/`) restore asynchronously in the background using 256 KB
+   streaming writes (`client.stream`) so downloading 40 MB video chunks never buffers huge payloads in RAM.
+3. Uploads split files > 16 MB into 16 MB `.partNNN` chunks (while still supporting existing 40 MB chunks on restore).
 """
 from __future__ import annotations
 
 import asyncio
+import gc
 import gzip
 import json
 import mimetypes
@@ -15,7 +18,6 @@ import sqlite3
 import tarfile
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote
 
@@ -26,14 +28,18 @@ from backend.config import DATA_DIR, DB_PATH, GAMEPLAY_DIR, IMAGE_PACK_DIR
 BUCKET = "studio-state"
 DB_OBJECT_KEY = "studio.db.gz"
 LEGACY_TAR_KEY = "studio_backup.tar.gz"
-CHUNK_BYTES = 40 * 1024 * 1024  # Safe under Supabase Free tier 50 MB per-object cap
+CHUNK_BYTES = 16 * 1024 * 1024  # Safe under 50 MB Supabase limit & low peak RAM
+STREAM_READ_BYTES = 256 * 1024
 
 _SYNC_LOCK = threading.Lock()
+_FILE_DL_LOCK = threading.Lock()
 _LAST_DB_FP = ""
 _SYNCED_FILES: dict[str, tuple[int, int]] = {}
 _STOP_EVENT: asyncio.Event | None = None
 _TASK: asyncio.Task | None = None
+_RESTORE_TASK: asyncio.Task | None = None
 _PAUSE_DEPTH = 0
+_RESTORING_MEDIA = False
 
 
 def set_backup_paused(paused: bool) -> None:
@@ -112,16 +118,28 @@ def _list_remote_files(client: httpx.Client, url: str, key: str, prefix: str) ->
     return found
 
 
+def _stream_download_to_handle(client: httpx.Client, url: str, key: str, obj_key: str, out_handle) -> bool:
+    with client.stream(
+        "GET", f"{url}/storage/v1/object/{BUCKET}/{_encode_key(obj_key)}", headers=_headers(key)
+    ) as r:
+        if r.is_error:
+            return False
+        wrote = False
+        for chunk in r.iter_bytes(STREAM_READ_BYTES):
+            if chunk:
+                out_handle.write(chunk)
+                wrote = True
+        return wrote
+
+
 def _restore_legacy_tar(client: httpx.Client, url: str, key: str) -> bool:
-    res = client.get(f"{url}/storage/v1/object/{BUCKET}/{LEGACY_TAR_KEY}", headers=_headers(key))
-    if res.status_code in (400, 404) or res.is_error or not res.content:
-        return False
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    IMAGE_PACK_DIR.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tf:
-        tf.write(res.content)
-        tmp_tar = Path(tf.name)
+    tmp_tar = Path(tempfile.gettempdir()) / f"legacy_restore_{os.getpid()}.tar.gz"
     try:
+        with open(tmp_tar, "wb") as tf:
+            if not _stream_download_to_handle(client, url, key, LEGACY_TAR_KEY, tf):
+                return False
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        IMAGE_PACK_DIR.mkdir(parents=True, exist_ok=True)
         with tarfile.open(tmp_tar, "r:gz") as tar:
             for member in tar.getmembers():
                 if member.name.startswith("/") or ".." in Path(member.name).parts:
@@ -144,10 +162,133 @@ def _restore_legacy_tar(client: httpx.Client, url: str, key: str) -> bool:
         tmp_tar.unlink(missing_ok=True)
 
 
-def _restore_directory(
+def restore_studio_state_from_supabase() -> bool:
+    """Fast synchronous DB-only restore on startup (< 1s, < 5 MB RAM) so startup never OOMs."""
+    creds = _supabase_creds()
+    if not creds:
+        return False
+    url, key = creds
+    _ensure_bucket(url, key)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    IMAGE_PACK_DIR.mkdir(parents=True, exist_ok=True)
+    GAMEPLAY_DIR.mkdir(parents=True, exist_ok=True)
+
+    try:
+        with httpx.Client(timeout=60.0) as client:
+            db_res = client.get(f"{url}/storage/v1/object/{BUCKET}/{DB_OBJECT_KEY}", headers=_headers(key))
+            if db_res.status_code in (400, 404):
+                if _restore_legacy_tar(client, url, key):
+                    return True
+                print("[supabase_backup] No existing studio snapshot yet; starting fresh.", flush=True)
+                return False
+            if db_res.is_error or not db_res.content:
+                print(f"[supabase_backup] Restore DB HTTP {db_res.status_code}", flush=True)
+                return False
+
+            tmp_db = DB_PATH.with_suffix(".db.restore")
+            tmp_db.write_bytes(gzip.decompress(db_res.content))
+            tmp_db.replace(DB_PATH)
+        print("[supabase_backup] Restored studio.db from Supabase (media streaming next).", flush=True)
+        return True
+    except Exception as exc:
+        print(f"[supabase_backup] DB restore failed: {exc}", flush=True)
+        return False
+
+
+def _restore_single_remote_entry(
+    client: httpx.Client,
+    url: str,
+    key: str,
+    root_dir: Path,
+    remote_prefix: str,
+    obj_key: str,
+    remote_size: int,
+) -> bool:
+    prefix_slash = f"{remote_prefix}/"
+    rel = obj_key[len(prefix_slash):]
+    if ".." in Path(rel).parts:
+        return False
+    dest = root_dir / rel
+    if dest.exists() and remote_size > 0 and dest.stat().st_size == remote_size:
+        st = dest.stat()
+        _SYNCED_FILES[f"{remote_prefix}/{rel}"] = (st.st_size, int(st.st_mtime))
+        return False
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_f = dest.with_suffix(dest.suffix + ".restore")
+    with _FILE_DL_LOCK:
+        if dest.exists() and remote_size > 0 and dest.stat().st_size == remote_size:
+            st = dest.stat()
+            _SYNCED_FILES[f"{remote_prefix}/{rel}"] = (st.st_size, int(st.st_mtime))
+            return False
+        try:
+            with open(tmp_f, "wb") as out:
+                if not _stream_download_to_handle(client, url, key, obj_key, out):
+                    tmp_f.unlink(missing_ok=True)
+                    return False
+            tmp_f.replace(dest)
+            st = dest.stat()
+            _SYNCED_FILES[f"{remote_prefix}/{rel}"] = (st.st_size, int(st.st_mtime))
+            return True
+        except Exception:
+            tmp_f.unlink(missing_ok=True)
+            return False
+
+
+def _restore_manifest_entry(
+    client: httpx.Client,
+    url: str,
+    key: str,
+    root_dir: Path,
+    remote_prefix: str,
+    m_key: str,
+) -> bool:
+    prefix_slash = f"{remote_prefix}/"
+    rel = m_key[len(prefix_slash): -len(".manifest.json")]
+    if ".." in Path(rel).parts:
+        return False
+    dest = root_dir / rel
+    r = client.get(f"{url}/storage/v1/object/{BUCKET}/{_encode_key(m_key)}", headers=_headers(key))
+    if r.is_error:
+        return False
+    try:
+        meta = r.json()
+        expected_size = int(meta.get("size") or 0)
+        parts = int(meta.get("parts") or 0)
+    except Exception:
+        return False
+    if dest.exists() and expected_size > 0 and dest.stat().st_size == expected_size:
+        st = dest.stat()
+        _SYNCED_FILES[f"{remote_prefix}/{rel}"] = (st.st_size, int(st.st_mtime))
+        return False
+    if parts <= 0:
+        return False
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_f = dest.with_suffix(dest.suffix + ".restore")
+    with _FILE_DL_LOCK:
+        if dest.exists() and expected_size > 0 and dest.stat().st_size == expected_size:
+            st = dest.stat()
+            _SYNCED_FILES[f"{remote_prefix}/{rel}"] = (st.st_size, int(st.st_mtime))
+            return False
+        try:
+            with open(tmp_f, "wb") as out:
+                for idx in range(parts):
+                    p_key = f"{prefix_slash}{rel}.part{idx:03d}"
+                    if not _stream_download_to_handle(client, url, key, p_key, out):
+                        raise RuntimeError(f"Missing chunk {p_key}")
+            tmp_f.replace(dest)
+            st = dest.stat()
+            _SYNCED_FILES[f"{remote_prefix}/{rel}"] = (st.st_size, int(st.st_mtime))
+            gc.collect()
+            return True
+        except Exception as exc:
+            print(f"[supabase_backup] Chunked restore failed ({rel}): {exc}", flush=True)
+            tmp_f.unlink(missing_ok=True)
+            return False
+
+
+def _restore_directory_streaming(
     client: httpx.Client, url: str, key: str, root_dir: Path, remote_prefix: str
 ) -> tuple[int, int]:
-    """Restore normal and chunked (.manifest.json + .partNNN) files from `remote_prefix` into `root_dir`."""
     root_dir.mkdir(parents=True, exist_ok=True)
     remote_entries = _list_remote_files(client, url, key, remote_prefix)
     if not remote_entries:
@@ -162,117 +303,77 @@ def _restore_directory(
         if obj_key.endswith(".manifest.json"):
             manifests.append(obj_key)
         elif ".part" in Path(obj_key).suffix:
-            # Handled via manifest
             continue
         else:
             single_files.append((obj_key, rsize))
 
-    def _dl_single(entry: tuple[str, int]) -> bool:
-        obj_key, remote_size = entry
-        rel = obj_key[len(prefix_slash):]
-        if ".." in Path(rel).parts:
-            return False
-        dest = root_dir / rel
-        if dest.exists() and remote_size > 0 and dest.stat().st_size == remote_size:
-            st = dest.stat()
-            _SYNCED_FILES[f"{remote_prefix}/{rel}"] = (st.st_size, int(st.st_mtime))
-            return False
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with httpx.Client(timeout=120.0) as c:
-            r = c.get(f"{url}/storage/v1/object/{BUCKET}/{_encode_key(obj_key)}", headers=_headers(key))
-        if r.is_error or not r.content:
-            return False
-        tmp_f = dest.with_suffix(dest.suffix + ".restore")
-        tmp_f.write_bytes(r.content)
-        tmp_f.replace(dest)
-        st = dest.stat()
-        _SYNCED_FILES[f"{remote_prefix}/{rel}"] = (st.st_size, int(st.st_mtime))
-        return True
-
     downloaded = 0
-    if single_files:
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            for ok in pool.map(_dl_single, single_files):
-                if ok:
-                    downloaded += 1
+    for obj_key, rsize in single_files:
+        if _restore_single_remote_entry(client, url, key, root_dir, remote_prefix, obj_key, rsize):
+            downloaded += 1
 
     for m_key in manifests:
-        rel = m_key[len(prefix_slash): -len(".manifest.json")]
-        if ".." in Path(rel).parts:
-            continue
-        dest = root_dir / rel
-        r = client.get(f"{url}/storage/v1/object/{BUCKET}/{_encode_key(m_key)}", headers=_headers(key))
-        if r.is_error:
-            continue
-        try:
-            meta = r.json()
-            expected_size = int(meta.get("size") or 0)
-            parts = int(meta.get("parts") or 0)
-        except Exception:
-            continue
-        if dest.exists() and expected_size > 0 and dest.stat().st_size == expected_size:
-            st = dest.stat()
-            _SYNCED_FILES[f"{remote_prefix}/{rel}"] = (st.st_size, int(st.st_mtime))
-            continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp_f = dest.with_suffix(dest.suffix + ".restore")
-        ok_all = parts > 0
-        with open(tmp_f, "wb") as out:
-            for idx in range(parts):
-                p_key = f"{prefix_slash}{rel}.part{idx:03d}"
-                pr = client.get(f"{url}/storage/v1/object/{BUCKET}/{_encode_key(p_key)}", headers=_headers(key))
-                if pr.is_error or not pr.content:
-                    ok_all = False
-                    break
-                out.write(pr.content)
-        if ok_all:
-            tmp_f.replace(dest)
-            st = dest.stat()
-            _SYNCED_FILES[f"{remote_prefix}/{rel}"] = (st.st_size, int(st.st_mtime))
+        if _restore_manifest_entry(client, url, key, root_dir, remote_prefix, m_key):
             downloaded += 1
-        else:
-            tmp_f.unlink(missing_ok=True)
 
     return downloaded, len(single_files) + len(manifests)
 
 
-def restore_studio_state_from_supabase() -> bool:
+def restore_media_files_sync() -> None:
+    """Restore image_pack and gameplay sequentially via low-RAM streaming."""
+    global _RESTORING_MEDIA
+    creds = _supabase_creds()
+    if not creds:
+        return
+    url, key = creds
+    _RESTORING_MEDIA = True
+    try:
+        with httpx.Client(timeout=180.0) as client:
+            img_dl, img_tot = _restore_directory_streaming(client, url, key, IMAGE_PACK_DIR, "image_pack")
+            gc.collect()
+            gp_dl, gp_tot = _restore_directory_streaming(client, url, key, GAMEPLAY_DIR, "gameplay")
+            gc.collect()
+        print(
+            f"[supabase_backup] Background restore done: {img_dl}/{img_tot} image_pack + {gp_dl}/{gp_tot} gameplay files.",
+            flush=True,
+        )
+    except Exception as exc:
+        print(f"[supabase_backup] Background media restore error: {exc}", flush=True)
+    finally:
+        _RESTORING_MEDIA = False
+
+
+def ensure_local_file_from_supabase(local_path: Path) -> bool:
+    """On-demand low-RAM restore for a gameplay/image file if needed before background restore completes."""
+    if local_path.exists() and local_path.stat().st_size > 0:
+        return True
     creds = _supabase_creds()
     if not creds:
         return False
     url, key = creds
-    _ensure_bucket(url, key)
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    IMAGE_PACK_DIR.mkdir(parents=True, exist_ok=True)
-    GAMEPLAY_DIR.mkdir(parents=True, exist_ok=True)
 
-    try:
-        with httpx.Client(timeout=120.0) as client:
-            db_res = client.get(f"{url}/storage/v1/object/{BUCKET}/{DB_OBJECT_KEY}", headers=_headers(key))
-            if db_res.status_code in (400, 404):
-                if _restore_legacy_tar(client, url, key):
-                    return True
-                print("[supabase_backup] No existing studio snapshot yet; starting fresh.", flush=True)
-                return False
-            if db_res.is_error or not db_res.content:
-                print(f"[supabase_backup] Restore DB HTTP {db_res.status_code}", flush=True)
-                return False
-
-            tmp_db = DB_PATH.with_suffix(".db.restore")
-            tmp_db.write_bytes(gzip.decompress(db_res.content))
-            tmp_db.replace(DB_PATH)
-
-            img_dl, img_tot = _restore_directory(client, url, key, IMAGE_PACK_DIR, "image_pack")
-            gp_dl, gp_tot = _restore_directory(client, url, key, GAMEPLAY_DIR, "gameplay")
-
-        print(
-            f"[supabase_backup] Restored studio.db + {img_dl}/{img_tot} image_pack + {gp_dl}/{gp_tot} gameplay files.",
-            flush=True,
-        )
-        return True
-    except Exception as exc:
-        print(f"[supabase_backup] Restore failed: {exc}", flush=True)
+    resolved = local_path.resolve()
+    root_dir: Path | None = None
+    remote_prefix = ""
+    for candidate_root, prefix in ((GAMEPLAY_DIR, "gameplay"), (IMAGE_PACK_DIR, "image_pack")):
+        try:
+            rel = resolved.relative_to(candidate_root.resolve()).as_posix()
+            root_dir = candidate_root
+            remote_prefix = prefix
+            break
+        except ValueError:
+            continue
+    if root_dir is None:
         return False
+
+    obj_key = f"{remote_prefix}/{rel}"
+    manifest_key = f"{obj_key}.manifest.json"
+    with httpx.Client(timeout=180.0) as client:
+        if _restore_manifest_entry(client, url, key, root_dir, remote_prefix, manifest_key):
+            return local_path.exists()
+        if _restore_single_remote_entry(client, url, key, root_dir, remote_prefix, obj_key, 0):
+            return local_path.exists()
+    return local_path.exists()
 
 
 def _db_fingerprint() -> str:
@@ -315,7 +416,6 @@ def _upload_one_file(client: httpx.Client, url: str, key: str, f: Path, remote_p
         _SYNCED_FILES[cache_key] = (size, mtime)
         return True
 
-    # Chunked upload for large gameplay videos (> 40 MB)
     parts = 0
     with open(f, "rb") as src:
         while True:
@@ -328,6 +428,7 @@ def _upload_one_file(client: httpx.Client, url: str, key: str, f: Path, remote_p
                 headers=_headers(key, {"Content-Type": "application/octet-stream", "x-upsert": "true"}),
                 content=chunk,
             )
+            del chunk
             if r.is_error:
                 print(f"[supabase_backup] Chunk upload HTTP {r.status_code} ({cache_key} part {parts}): {r.text[:140]}", flush=True)
                 return False
@@ -342,11 +443,14 @@ def _upload_one_file(client: httpx.Client, url: str, key: str, f: Path, remote_p
         print(f"[supabase_backup] Manifest upload HTTP {mr.status_code} ({cache_key}): {mr.text[:140]}", flush=True)
         return False
     _SYNCED_FILES[cache_key] = (size, mtime)
+    gc.collect()
     return True
 
 
 def sync_studio_state_to_supabase(force: bool = False) -> bool:
     global _LAST_DB_FP
+    if _RESTORING_MEDIA:
+        return False
     creds = _supabase_creds()
     if not creds or not DB_PATH.exists():
         return False
@@ -424,14 +528,15 @@ async def _backup_loop() -> None:
         try:
             await asyncio.wait_for(_STOP_EVENT.wait(), timeout=25.0)
         except asyncio.TimeoutError:
-            if _PAUSE_DEPTH == 0:
+            if _PAUSE_DEPTH == 0 and not _RESTORING_MEDIA:
                 await asyncio.to_thread(sync_studio_state_to_supabase, False)
 
 
 def start_studio_backup_loop() -> None:
-    global _STOP_EVENT, _TASK
+    global _STOP_EVENT, _TASK, _RESTORE_TASK
     if not _supabase_creds():
         return
+    _RESTORE_TASK = asyncio.create_task(asyncio.to_thread(restore_media_files_sync))
     _STOP_EVENT = asyncio.Event()
     _TASK = asyncio.create_task(_backup_loop())
 

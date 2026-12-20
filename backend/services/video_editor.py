@@ -122,7 +122,7 @@ def list_gameplay_assets() -> list[dict[str, Any]]:
         return [
             dict(r)
             for r in rows
-            if r["source_type"] != "google_drive" and r["file_path"] and Path(r["file_path"]).exists()
+            if r["source_type"] != "google_drive" and r["file_path"]
         ]
 
 
@@ -175,11 +175,13 @@ def _pick_gameplay_asset() -> dict[str, Any] | None:
         rows = [
             dict(r)
             for r in conn.execute("SELECT * FROM gameplay_assets WHERE is_active = 1").fetchall()
-            if r["source_type"] != "google_drive" and r["file_path"] and Path(r["file_path"]).exists()
+            if r["source_type"] != "google_drive" and r["file_path"]
         ]
     if not rows:
         return None
-    return random.choice(rows)
+    # Prefer already-downloaded gameplay files, otherwise fall back to any restored DB entry (fetched on-demand)
+    local_ready = [r for r in rows if Path(r["file_path"]).exists()]
+    return random.choice(local_ready or rows)
 
 
 async def compose_parkour_short(
@@ -201,14 +203,26 @@ async def compose_parkour_short(
     gp = _pick_gameplay_asset()
     gp_path: Path | None = None
     if gp:
-        gp_path = Path(gp["file_path"])
-        gp_dur = float(gp.get("duration_sec") or 0.0)
-        gameplay_id = gp["id"]
-    else:
+        cand = Path(gp["file_path"])
+        if not cand.exists():
+            from backend.services.supabase_backup import ensure_local_file_from_supabase
+            await asyncio.to_thread(ensure_local_file_from_supabase, cand)
+        if cand.exists():
+            gp_path = cand
+            gp_dur = float(gp.get("duration_sec") or 0.0)
+            gameplay_id = gp["id"]
+    if gp_path is None:
         gp_path = await asyncio.to_thread(_ensure_demo_parkour_fallback)
         gp_dur = 6.0
         gameplay_id = "starter_demo"
         log_activity(worker_name, "No parkour gameplay uploaded yet — using temporary starter loop", level="warn")
+
+    # Ensure any matched beat image that hasn't finished background restore yet is streamed locally first
+    missing_imgs = {str(b.get("image_path") or "") for b in matched_beats if b.get("image_path") and not Path(str(b.get("image_path"))).exists()}
+    if missing_imgs:
+        from backend.services.supabase_backup import ensure_local_file_from_supabase
+        for mp in missing_imgs:
+            await asyncio.to_thread(ensure_local_file_from_supabase, Path(mp))
 
     if on_progress:
         await on_progress(15, "Rendering Hindi captions, emojis & image cards...")
