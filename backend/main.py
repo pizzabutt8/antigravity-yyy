@@ -1202,7 +1202,7 @@ class ScheduleUpdateReq(BaseModel):
     timezone: str = "Asia/Kolkata"
     privacy_status: str = "public"
     auto_approve_scripts: bool = True
-    auto_publish: bool = True
+    auto_publish: bool = False
     min_director_score: float = 6.5
     categories: list[str] = DEFAULT_CATEGORIES
 
@@ -1223,7 +1223,7 @@ async def api_update_schedule(body: ScheduleUpdateReq):
                 body.timezone,
                 body.privacy_status,
                 1 if body.auto_approve_scripts else 0,
-                1 if body.auto_publish else 0,
+                0,  # Mandatory video review: auto_publish is enforced OFF on scheduled config
                 body.min_director_score,
                 json.dumps(body.categories),
                 utc_now(),
@@ -1244,7 +1244,7 @@ class ScheduleProjectJobReq(BaseModel):
     scheduled_for_local: str
     timezone: str = "Asia/Kolkata"
     privacy_status: str = "public"
-    auto_publish: bool = True
+    auto_publish: bool = False
     title: str = ""
     description: str = ""
     tags: list[str] = []
@@ -1292,8 +1292,11 @@ async def api_schedule_project_job(body: ScheduleProjectJobReq):
             tags=tags,
             category=proj.get("category") or "Minecraft Mysteries",
             privacy_status=body.privacy_status,
-            auto_publish=body.auto_publish,
+            # Mandatory approval: queued projects always wait in pending_review until explicitly approved.
+            auto_publish=False,
+            status="pending_review",
             video_storage_key=storage_key,
+            review_video_storage_key=storage_key,
             video_local_path=str(video_path),
         )
     except Exception as exc:

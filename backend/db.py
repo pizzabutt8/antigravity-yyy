@@ -253,7 +253,7 @@ def init_db() -> None:
                 timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
                 privacy_status TEXT NOT NULL DEFAULT 'public',
                 auto_approve_scripts INTEGER NOT NULL DEFAULT 1,
-                auto_publish INTEGER NOT NULL DEFAULT 1,
+                auto_publish INTEGER NOT NULL DEFAULT 0,
                 min_director_score REAL NOT NULL DEFAULT 7.0,
                 categories_json TEXT NOT NULL DEFAULT '["Minecraft Mysteries","Gaming Facts","Shocking Experiments","Horror Lore"]',
                 last_run_at TEXT,
@@ -273,6 +273,9 @@ def init_db() -> None:
                 privacy_status TEXT NOT NULL DEFAULT 'public',
                 auto_publish INTEGER NOT NULL DEFAULT 0,
                 video_storage_key TEXT NOT NULL DEFAULT '',
+                review_video_storage_key TEXT NOT NULL DEFAULT '',
+                thumbnail_storage_key TEXT NOT NULL DEFAULT '',
+                duration_sec REAL NOT NULL DEFAULT 0,
                 video_local_path TEXT NOT NULL DEFAULT '',
                 timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
                 scheduled_for TEXT NOT NULL,
@@ -283,6 +286,15 @@ def init_db() -> None:
                 is_permanent_error INTEGER NOT NULL DEFAULT 0,
                 error_code TEXT NOT NULL DEFAULT '',
                 last_error TEXT NOT NULL DEFAULT '',
+                rejection_reason TEXT NOT NULL DEFAULT '',
+                replacement_count INTEGER NOT NULL DEFAULT 0,
+                max_replacements INTEGER NOT NULL DEFAULT 3,
+                parent_job_id TEXT NOT NULL DEFAULT '',
+                previous_topics_json TEXT NOT NULL DEFAULT '[]',
+                reviewed_at TEXT,
+                approved_at TEXT,
+                uploaded_at TEXT,
+                generated_at TEXT,
                 youtube_video_id TEXT NOT NULL DEFAULT '',
                 youtube_url TEXT NOT NULL DEFAULT '',
                 locked_by TEXT NOT NULL DEFAULT '',
@@ -342,6 +354,25 @@ def _ensure_schema_migrations(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE gameplay_assets ADD COLUMN drive_md5_checksum TEXT DEFAULT ''")
     if "drive_web_view_link" not in gameplay_cols:
         conn.execute("ALTER TABLE gameplay_assets ADD COLUMN drive_web_view_link TEXT DEFAULT ''")
+
+    # Safely migrate cloud_scheduled_jobs for mandatory Video Review & Approval workflow
+    cj_cols = {r["name"] for r in conn.execute("PRAGMA table_info(cloud_scheduled_jobs)").fetchall()}
+    for col_name, col_def in (
+        ("review_video_storage_key", "TEXT NOT NULL DEFAULT ''"),
+        ("thumbnail_storage_key", "TEXT NOT NULL DEFAULT ''"),
+        ("duration_sec", "REAL NOT NULL DEFAULT 0"),
+        ("rejection_reason", "TEXT NOT NULL DEFAULT ''"),
+        ("replacement_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("max_replacements", "INTEGER NOT NULL DEFAULT 3"),
+        ("parent_job_id", "TEXT NOT NULL DEFAULT ''"),
+        ("previous_topics_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("reviewed_at", "TEXT"),
+        ("approved_at", "TEXT"),
+        ("uploaded_at", "TEXT"),
+        ("generated_at", "TEXT"),
+    ):
+        if col_name not in cj_cols:
+            conn.execute(f"ALTER TABLE cloud_scheduled_jobs ADD COLUMN {col_name} {col_def}")
 
     # Ensure new niche 'Minecraft Lores' is added safely into existing active_categories & schedule_config
     now = utc_now()

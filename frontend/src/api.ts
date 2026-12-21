@@ -1,7 +1,37 @@
 const BASE = ((import.meta as any).env?.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+const ADMIN_TOKEN_KEY = 'lapemint_admin_token';
+
+export function getAdminToken(): string {
+  try {
+    return sessionStorage.getItem(ADMIN_TOKEN_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setAdminToken(token: string): void {
+  try {
+    const clean = token.trim();
+    if (clean) sessionStorage.setItem(ADMIN_TOKEN_KEY, clean);
+    else sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function authHeaders(extra?: HeadersInit): HeadersInit {
+  const token = getAdminToken();
+  const base: Record<string, string> = {};
+  if (token) base.Authorization = `Bearer ${token}`;
+  if (!extra) return base;
+  return { ...base, ...(extra as Record<string, string>) };
+}
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, init);
+  const res = await fetch(`${BASE}${path}`, {
+    ...init,
+    headers: authHeaders(init?.headers),
+  });
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
     try {
@@ -10,7 +40,9 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore
     }
-    throw new Error(msg);
+    const err = new Error(msg) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }
@@ -328,6 +360,60 @@ export const api = {
     ),
   cloudImagePreviewUrl: (storageKey: string) =>
     `${BASE}/api/cloud-image-packs/file?key=${encodeURIComponent(storageKey)}`,
+
+  // Protected Video Review & Approval Workflow
+  getHealth: () =>
+    req<{
+      ok: boolean;
+      runtime?: string;
+      mandatory_review?: boolean;
+      supabase_configured?: boolean;
+      github_dispatch_configured?: boolean;
+      admin_auth_configured?: boolean;
+      timezone?: string;
+    }>('/api/health'),
+  getReviewQueue: () =>
+    req<{
+      ok: boolean;
+      mandatory_review: boolean;
+      schedule: any;
+      counts: {
+        generating: number;
+        pending_review: number;
+        approved_uploading: number;
+        published: number;
+        rejected: number;
+      };
+      sections: {
+        generating: any[];
+        pending_review: any[];
+        approved_uploading: any[];
+        published: any[];
+        rejected: any[];
+      };
+      runs: any[];
+    }>('/api/review-queue'),
+  getReviewDetail: (id: string) => req<{ ok: boolean; job: any; runs: any[] }>(`/api/review/${encodeURIComponent(id)}`),
+  approveReviewJob: (
+    id: string,
+    payload: { title: string; description: string; tags: string[]; privacy_status: string }
+  ) =>
+    req<any>(`/api/review/${encodeURIComponent(id)}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  rejectReviewJob: (id: string, reason = '') =>
+    req<any>(`/api/review/${encodeURIComponent(id)}/reject`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason }),
+    }),
+  reviewVideoUrl: (id: string) => {
+    const token = getAdminToken();
+    const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+    return `${BASE}/api/review/${encodeURIComponent(id)}/video${qs}`;
+  },
 
   // Expert HR & Persistent Skill Memories (Mira)
   getHrOverview: () => req<{ agents: any[] }>('/api/hr/overview'),

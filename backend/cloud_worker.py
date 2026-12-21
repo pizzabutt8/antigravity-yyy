@@ -29,6 +29,8 @@ from backend.services.cloud_scheduler import (
     record_job_run,
     retry_backoff_seconds,
     update_job,
+    upload_render_for_cloud_worker,
+    upload_thumbnail_for_cloud_worker,
 )
 from backend.services.connectors import initialize_connector_store
 from backend.services.supabase_backup import (
@@ -54,13 +56,19 @@ async def _execute_publish_job(job: dict[str, Any], worker_id: str) -> dict[str,
     # Duplicate-upload safeguard: if YouTube ID is already recorded on the job, complete immediately.
     if job.get("youtube_video_id"):
         return {
+            "final_status": "completed",
             "youtube_video_id": job["youtube_video_id"],
             "youtube_url": job.get("youtube_url") or f"https://www.youtube.com/shorts/{job['youtube_video_id']}",
             "message": "Duplicate upload prevented — video already published to YouTube.",
         }
 
-    if not job.get("auto_publish"):
-        raise RuntimeError("Job is not explicitly approved for automatic publishing (auto_publish=false).")
+    # MANDATORY HUMAN APPROVAL GUARD: no upload may ever execute without explicit approval!
+    if job.get("status") in ("pending_review", "rejected", "review_limit_reached", "cancelled"):
+        raise PermissionError(f"Upload blocked: job {job_id} is in status '{job.get('status')}' and is not approved.")
+    if job.get("rejection_reason"):
+        raise PermissionError(f"Upload blocked: job {job_id} was rejected and can never be uploaded.")
+    if not job.get("approved_at"):
+        raise PermissionError(f"Upload blocked: job {job_id} lacks explicit user approval (approved_at missing).")
 
     project_id = str(job.get("project_id") or "")
     # Also check local/restored project record for an existing youtube_video_id
@@ -72,6 +80,7 @@ async def _execute_publish_job(job: dict[str, Any], worker_id: str) -> dict[str,
             vid_id = proj_row["youtube_video_id"]
             vid_url = proj_row["youtube_url"] or f"https://www.youtube.com/shorts/{vid_id}"
             return {
+                "final_status": "completed",
                 "youtube_video_id": vid_id,
                 "youtube_url": vid_url,
                 "message": "Duplicate upload prevented — project already has youtube_video_id.",
@@ -79,10 +88,10 @@ async def _execute_publish_job(job: dict[str, Any], worker_id: str) -> dict[str,
 
     update_job(job_id, status="processing")
 
-    # Resolve video file: prefer downloaded Supabase Storage render, then local path, then project path
+    # Resolve video file: ALWAYS prefer exact approved MP4 in persistent Supabase Storage
     tmp_video = TEMP_DIR / "cloud_jobs" / f"{job_id}.mp4"
     video_path: Path | None = None
-    storage_key = str(job.get("video_storage_key") or "").strip()
+    storage_key = str(job.get("review_video_storage_key") or job.get("video_storage_key") or "").strip()
     if storage_key:
         ok = await asyncio.to_thread(download_render_for_cloud_worker, storage_key, tmp_video)
         if ok and tmp_video.exists() and tmp_video.stat().st_size > 10_000:
@@ -154,59 +163,94 @@ async def _execute_publish_job(job: dict[str, Any], worker_id: str) -> dict[str,
         project_id=project_id,
     )
     return {
+        "final_status": "completed",
+        "uploaded_at": now,
         "youtube_video_id": res["youtube_video_id"],
         "youtube_url": res["youtube_url"],
-        "message": f"Uploaded to YouTube ({privacy}) -> {res['youtube_url']}",
+        "message": f"Uploaded approved Short to YouTube ({privacy}) -> {res['youtube_url']}",
     }
 
 
 async def _execute_daily_short_job(job: dict[str, Any], worker_id: str) -> dict[str, Any]:
-    """Generate a full Short on the cloud worker and optionally auto-publish if explicitly enabled."""
+    """Generate a full Short, persist MP4 to Supabase Storage, and place it in `pending_review`.
+
+    MANDATORY APPROVAL: This function NEVER calls YouTube upload.
+    """
     from backend.services.pipeline_runner import run_full_autonomous_cycle
 
     job_id = job["id"]
-    update_job(job_id, status="processing")
+    update_job(job_id, status="processing", auto_publish=False)
 
-    # Ensure media assets are restored locally before rendering
+    # Ensure media assets (including newly uploaded Supabase cloud image packs) are restored locally
     await asyncio.to_thread(restore_media_files_sync)
     from backend.services.cloud_image_packs import sync_cloud_image_packs_to_sqlite
     await asyncio.to_thread(sync_cloud_image_packs_to_sqlite)
 
     category = str(job.get("category") or "Minecraft Mysteries")
-    auto_pub = bool(job.get("auto_publish"))
-    privacy = str(job.get("privacy_status") or "public").strip().lower()
-    publish_mode = "public" if privacy == "public" else "auto"
+    avoid_topics = list(job.get("previous_topics") or [])
     res = await run_full_autonomous_cycle(
         category=category,
-        auto_publish=auto_pub,
+        auto_publish=False,
         wait_for_completion=True,
-        publish_mode=publish_mode,
+        avoid_topics=avoid_topics,
     )
     project_id = str(res.get("project_id") or "")
-    yt_id = ""
-    yt_url = ""
-    if project_id:
-        with get_conn() as conn:
-            row = conn.execute("SELECT youtube_video_id, youtube_url, status FROM projects WHERE id = ?", (project_id,)).fetchone()
-        if row:
-            yt_id = str(row["youtube_video_id"] or "")
-            yt_url = str(row["youtube_url"] or "")
-    if project_id:
-        update_job(job_id, project_id=project_id)
-    if auto_pub and not yt_id:
-        proj_status = row["status"] if row else res.get("status")
-        raise RuntimeError(
-            f"Daily Short pipeline finished without a YouTube upload (project={project_id}, status={proj_status})."
-        )
+    if not project_id:
+        raise RuntimeError(f"Generation cycle did not return a project_id (status={res.get('status')}).")
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+    if not row:
+        raise RuntimeError(f"Generated project {project_id} not found in database.")
+    proj = dict(row)
+    if proj.get("status") == "rejected":
+        raise RuntimeError(f"Generated project {project_id} failed/rejected: {proj.get('rejection_reason') or 'unknown'}")
+
+    video_path = Path(str(proj.get("video_path") or "") or str(RENDERS_DIR / f"{project_id}.mp4"))
+    if not video_path.exists() or video_path.stat().st_size < 10_000:
+        raise FileNotFoundError(f"Rendered MP4 missing or empty for project {project_id}: {video_path}")
+
+    # Upload rendered MP4 (+ optional thumbnail) to persistent Supabase Storage for web review
+    storage_key = await asyncio.to_thread(upload_render_for_cloud_worker, project_id, video_path)
+    if not storage_key:
+        raise RuntimeError(f"Failed to upload rendered MP4 for project {project_id} to Supabase Storage.")
+
+    thumb_key = ""
+    thumb_path = Path(str(proj.get("thumb_path") or "") or str(RENDERS_DIR / f"{project_id}_thumb.jpg"))
+    if thumb_path.exists() and thumb_path.stat().st_size > 100:
+        thumb_key = await asyncio.to_thread(upload_thumbnail_for_cloud_worker, project_id, thumb_path)
+
+    script_obj: dict[str, Any] = {}
+    try:
+        script_obj = json.loads(proj.get("script_json") or "{}")
+    except Exception:
+        script_obj = {}
+    title = str(script_obj.get("title_hindi") or proj.get("title") or "Lapemint Short").strip()[:95]
+    description = str(script_obj.get("description_hindi") or f"{title}\n\n#shorts #hindishorts").strip()[:4900]
+    tags = script_obj.get("tags") or ["shorts", "hindi", "minecraft"]
+    duration_sec = float(proj.get("duration_sec") or 0.0)
+    now = utc_now()
+
     log_activity(
         "System",
-        f"Cloud worker {worker_id} finished daily Short ({category}, project={project_id}, auto_publish={auto_pub})",
+        f"Cloud worker {worker_id} rendered Short '{title}' ({duration_sec:.1f}s) -> queued for mandatory VIDEO REVIEW",
         project_id=project_id,
     )
     return {
-        "youtube_video_id": yt_id,
-        "youtube_url": yt_url,
-        "message": f"Daily Short pipeline completed (project={project_id}, status={res.get('status')}).",
+        "final_status": "pending_review",
+        "project_id": project_id,
+        "title": title,
+        "description": description,
+        "tags_json": json.dumps(tags, ensure_ascii=False),
+        "duration_sec": duration_sec,
+        "video_storage_key": storage_key,
+        "review_video_storage_key": storage_key,
+        "thumbnail_storage_key": thumb_key,
+        "generated_at": now,
+        "auto_publish": False,
+        "youtube_video_id": "",
+        "youtube_url": "",
+        "message": f"Rendered Short ready for review (project={project_id}, storage={storage_key}).",
     }
 
 
@@ -260,7 +304,7 @@ async def process_due_jobs(worker_id: str, max_jobs: int = 3, dry_run: bool = Fa
         max_attempts = int(job.get("max_attempts") or 4)
         started_at = utc_now()
         try:
-            if job["job_type"] == "publish_project":
+            if job["job_type"] in ("publish_project", "review_upload"):
                 out = await _execute_publish_job(job, worker_id)
             elif job["job_type"] == "daily_short":
                 out = await _execute_daily_short_job(job, worker_id)
@@ -269,30 +313,48 @@ async def process_due_jobs(worker_id: str, max_jobs: int = 3, dry_run: bool = Fa
                 raise ValueError(f"Unknown job_type: {job['job_type']}")
 
             now = utc_now()
-            update_job(
-                job_id,
-                status="completed",
-                youtube_video_id=out.get("youtube_video_id", ""),
-                youtube_url=out.get("youtube_url", ""),
-                error_code="",
-                last_error="",
-                is_permanent_error=False,
-                locked_by="",
-                locked_at=None,
-                lease_expires_at=None,
-                completed_at=now,
-            )
+            final_status = str(out.get("final_status") or "completed")
+            patch_fields: dict[str, Any] = {
+                "status": final_status,
+                "error_code": "",
+                "last_error": "",
+                "is_permanent_error": False,
+                "locked_by": "",
+                "locked_at": None,
+                "lease_expires_at": None,
+            }
+            if final_status == "pending_review":
+                patch_fields.update({
+                    "project_id": out.get("project_id", ""),
+                    "title": out.get("title", ""),
+                    "description": out.get("description", ""),
+                    "tags_json": out.get("tags_json", "[]"),
+                    "duration_sec": float(out.get("duration_sec") or 0.0),
+                    "video_storage_key": out.get("video_storage_key", ""),
+                    "review_video_storage_key": out.get("review_video_storage_key", ""),
+                    "thumbnail_storage_key": out.get("thumbnail_storage_key", ""),
+                    "generated_at": out.get("generated_at", now),
+                    "auto_publish": False,
+                })
+            else:
+                patch_fields.update({
+                    "youtube_video_id": out.get("youtube_video_id", ""),
+                    "youtube_url": out.get("youtube_url", ""),
+                    "uploaded_at": out.get("uploaded_at", now),
+                    "completed_at": now,
+                })
+            update_job(job_id, **patch_fields)
             record_job_run(
                 job_id=job_id,
                 worker_id=worker_id,
                 attempt_number=attempt,
-                status="completed",
+                status=final_status,
                 message=out.get("message", "Completed"),
                 youtube_video_id=out.get("youtube_video_id", ""),
                 started_at=started_at,
             )
             summary["completed"] += 1
-            summary["results"].append({"job_id": job_id, "status": "completed", **out})
+            summary["results"].append({"job_id": job_id, "status": final_status, **out})
         except Exception as exc:
             is_perm, err_code = is_permanent_upload_error(exc)
             err_msg = str(exc)[:900]

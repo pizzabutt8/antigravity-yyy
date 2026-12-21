@@ -26,14 +26,29 @@ VALID_STATUSES = (
     "scheduled",
     "queued",
     "processing",
+    "pending_review",
+    "approved",
     "uploading",
     "completed",
+    "rejected",
+    "review_limit_reached",
     "failed",
     "retry_pending",
     "cancelled",
 )
 
+VALID_JOB_TYPES = (
+    "publish_project",
+    "daily_short",
+    "review_upload",
+)
+
+MAX_REVIEW_REPLACEMENTS = 3
+
 PERMANENT_ERROR_MARKERS = (
+    "upload blocked",
+    "lacks explicit user approval",
+    "was rejected and can never be uploaded",
     "invalid_grant",
     "token has been expired or revoked",
     "insufficient authentication scopes",
@@ -190,8 +205,16 @@ def _normalize_job_row(row: dict[str, Any]) -> dict[str, Any]:
         out["tags"] = json.loads(raw_tags) if isinstance(raw_tags, str) else list(raw_tags)
     except Exception:
         out["tags"] = []
+    raw_prev = out.get("previous_topics_json") or "[]"
+    try:
+        out["previous_topics"] = json.loads(raw_prev) if isinstance(raw_prev, str) else list(raw_prev)
+    except Exception:
+        out["previous_topics"] = []
     out["auto_publish"] = bool(out.get("auto_publish"))
     out["is_permanent_error"] = bool(out.get("is_permanent_error"))
+    out["replacement_count"] = int(out.get("replacement_count") or 0)
+    out["max_replacements"] = int(out.get("max_replacements") or MAX_REVIEW_REPLACEMENTS)
+    out["duration_sec"] = float(out.get("duration_sec") or 0.0)
     return out
 
 
@@ -261,25 +284,42 @@ def create_scheduled_job(
     privacy_status: str = "public",
     auto_publish: bool = False,
     video_storage_key: str = "",
+    review_video_storage_key: str = "",
+    thumbnail_storage_key: str = "",
+    duration_sec: float = 0.0,
     video_local_path: str = "",
     idempotency_key: str = "",
     max_attempts: int = 4,
+    status: str = "scheduled",
+    parent_job_id: str = "",
+    replacement_count: int = 0,
+    max_replacements: int = MAX_REVIEW_REPLACEMENTS,
+    previous_topics: list[str] | None = None,
+    approved_at: str | None = None,
+    reviewed_at: str | None = None,
+    generated_at: str | None = None,
 ) -> dict[str, Any]:
     """Create a persistent scheduled job (idempotent via unique idempotency_key)."""
-    if job_type not in ("publish_project", "daily_short"):
-        raise ValueError("job_type must be 'publish_project' or 'daily_short'.")
+    if job_type not in VALID_JOB_TYPES:
+        raise ValueError(f"job_type must be one of {VALID_JOB_TYPES}.")
+    if status not in VALID_STATUSES:
+        raise ValueError(f"status must be one of {VALID_STATUSES}.")
     if privacy_status not in ("public", "unlisted", "private"):
         raise ValueError("privacy_status must be public, unlisted, or private.")
-    if job_type == "publish_project" and not project_id:
-        raise ValueError("project_id is required for publish_project jobs.")
+    if job_type in ("publish_project", "review_upload") and not (project_id or video_storage_key or review_video_storage_key):
+        raise ValueError("project_id or video storage key is required for upload jobs.")
+    # Mandatory approval guard: upload jobs cannot be auto-published without approved_at.
+    if job_type in ("publish_project", "review_upload") and auto_publish and not approved_at:
+        auto_publish = False
 
     sched_utc, resolved_tz = parse_scheduled_time(scheduled_for_iso, timezone_name)
     idem = (idempotency_key or "").strip() or (
-        f"pub:{project_id}:{sched_utc}" if job_type == "publish_project" else f"daily:{sched_utc[:10]}"
+        f"pub:{project_id}:{sched_utc}" if job_type in ("publish_project", "review_upload") else f"daily:{sched_utc[:10]}"
     )
     job_id = "job_" + uuid.uuid4().hex[:12]
     now = utc_now()
     tags_json = json.dumps([str(t).strip().lstrip("#") for t in (tags or []) if str(t).strip()][:20], ensure_ascii=False)
+    prev_topics_json = json.dumps([str(t).strip() for t in (previous_topics or []) if str(t).strip()][:20], ensure_ascii=False)
 
     record = {
         "id": job_id,
@@ -293,16 +333,28 @@ def create_scheduled_job(
         "privacy_status": privacy_status,
         "auto_publish": bool(auto_publish),
         "video_storage_key": video_storage_key,
+        "review_video_storage_key": review_video_storage_key or video_storage_key,
+        "thumbnail_storage_key": thumbnail_storage_key,
+        "duration_sec": float(duration_sec or 0.0),
         "video_local_path": video_local_path,
         "timezone": resolved_tz,
         "scheduled_for": sched_utc,
-        "status": "scheduled",
+        "status": status,
         "attempt_count": 0,
         "max_attempts": max(1, min(10, int(max_attempts))),
         "next_retry_at": None,
         "is_permanent_error": False,
         "error_code": "",
         "last_error": "",
+        "rejection_reason": "",
+        "replacement_count": max(0, int(replacement_count or 0)),
+        "max_replacements": max(1, min(10, int(max_replacements or MAX_REVIEW_REPLACEMENTS))),
+        "parent_job_id": parent_job_id,
+        "previous_topics_json": prev_topics_json,
+        "reviewed_at": reviewed_at,
+        "approved_at": approved_at,
+        "uploaded_at": None,
+        "generated_at": generated_at,
         "youtube_video_id": "",
         "youtube_url": "",
         "locked_by": "",
@@ -330,19 +382,28 @@ def create_scheduled_job(
             """
             INSERT INTO cloud_scheduled_jobs (
                 id, idempotency_key, job_type, project_id, title, description, tags_json,
-                category, privacy_status, auto_publish, video_storage_key, video_local_path,
+                category, privacy_status, auto_publish, video_storage_key, review_video_storage_key,
+                thumbnail_storage_key, duration_sec, video_local_path,
                 timezone, scheduled_for, status, attempt_count, max_attempts, next_retry_at,
-                is_permanent_error, error_code, last_error, youtube_video_id, youtube_url,
+                is_permanent_error, error_code, last_error, rejection_reason,
+                replacement_count, max_replacements, parent_job_id, previous_topics_json,
+                reviewed_at, approved_at, uploaded_at, generated_at,
+                youtube_video_id, youtube_url,
                 locked_by, locked_at, lease_expires_at, completed_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 record["id"], record["idempotency_key"], record["job_type"], record["project_id"],
                 record["title"], record["description"], record["tags_json"], record["category"],
                 record["privacy_status"], 1 if record["auto_publish"] else 0,
-                record["video_storage_key"], record["video_local_path"], record["timezone"],
+                record["video_storage_key"], record["review_video_storage_key"],
+                record["thumbnail_storage_key"], record["duration_sec"],
+                record["video_local_path"], record["timezone"],
                 record["scheduled_for"], record["status"], record["attempt_count"], record["max_attempts"],
                 record["next_retry_at"], 0, record["error_code"], record["last_error"],
+                record["rejection_reason"], record["replacement_count"], record["max_replacements"],
+                record["parent_job_id"], record["previous_topics_json"],
+                record["reviewed_at"], record["approved_at"], record["uploaded_at"], record["generated_at"],
                 record["youtube_video_id"], record["youtube_url"], record["locked_by"],
                 record["locked_at"], record["lease_expires_at"], record["completed_at"],
                 record["created_at"], record["updated_at"],
@@ -374,7 +435,8 @@ def enqueue_due_daily_job(grace_hours: int = 6) -> dict[str, Any] | None:
         title=f"Daily Short ({local_date})",
         category=cat,
         privacy_status=str(cfg.get("privacy_status") or "public"),
-        auto_publish=bool(cfg.get("auto_publish")),
+        # Mandatory human review: daily scheduled runs ALWAYS stop at pending_review.
+        auto_publish=False,
         idempotency_key=f"daily_short:{local_date}",
     )
 
@@ -440,16 +502,35 @@ def claim_due_jobs(worker_id: str, limit: int = 3, lease_seconds: int = 1800) ->
             """
             SELECT * FROM cloud_scheduled_jobs
             WHERE (
-                (status = 'scheduled' AND scheduled_for <= ?)
-                OR (status = 'retry_pending' AND COALESCE(next_retry_at, scheduled_for) <= ?)
-                OR (status IN ('queued', 'processing', 'uploading') AND (lease_expires_at IS NULL OR lease_expires_at < ?))
+                (
+                    job_type = 'daily_short'
+                    AND (
+                        (status = 'scheduled' AND scheduled_for <= ?)
+                        OR (status = 'retry_pending' AND COALESCE(next_retry_at, scheduled_for) <= ?)
+                        OR (status IN ('queued', 'processing') AND (lease_expires_at IS NULL OR lease_expires_at < ?))
+                    )
+                )
+                OR (
+                    job_type IN ('publish_project', 'review_upload')
+                    AND approved_at IS NOT NULL
+                    AND rejection_reason = ''
+                    AND youtube_video_id = ''
+                    AND (
+                        (status IN ('approved', 'scheduled') AND scheduled_for <= ?)
+                        OR (status = 'retry_pending' AND COALESCE(next_retry_at, scheduled_for) <= ?)
+                        OR (status IN ('queued', 'processing', 'uploading') AND (lease_expires_at IS NULL OR lease_expires_at < ?))
+                    )
+                )
             )
+            AND status NOT IN ('pending_review', 'rejected', 'review_limit_reached', 'completed', 'cancelled', 'failed')
             AND attempt_count < max_attempts
             AND is_permanent_error = 0
-            ORDER BY scheduled_for ASC
+            ORDER BY
+                CASE WHEN job_type IN ('publish_project', 'review_upload') THEN 0 ELSE 1 END ASC,
+                scheduled_for ASC
             LIMIT ?
             """,
-            (now_iso, now_iso, now_iso, limit),
+            (now_iso, now_iso, now_iso, now_iso, now_iso, now_iso, limit),
         ).fetchall()
         for row in rows:
             cur = conn.execute(
@@ -566,6 +647,188 @@ def cancel_job(job_id: str) -> dict[str, Any]:
     return updated
 
 
+def get_job(job_id: str) -> dict[str, Any] | None:
+    if supabase_scheduler_available():
+        rows = _sb_rest("GET", JOBS_TABLE, params={"select": "*", "id": f"eq.{job_id}", "limit": "1"})
+        return _normalize_job_row(rows[0]) if rows else None
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM cloud_scheduled_jobs WHERE id = ?", (job_id,)).fetchone()
+    return _normalize_job_row(dict(row)) if row else None
+
+
+def approve_review_job(
+    job_id: str,
+    *,
+    title: str | None = None,
+    description: str | None = None,
+    tags: list[str] | None = None,
+    privacy_status: str | None = None,
+) -> dict[str, Any]:
+    """Approve a pending_review job and atomically create ONE separate review_upload job."""
+    job = get_job(job_id)
+    if not job:
+        raise ValueError(f"Review job {job_id} not found.")
+    if job["status"] != "pending_review":
+        raise PermissionError(f"Job {job_id} cannot be approved from status '{job['status']}'.")
+    if job.get("rejection_reason"):
+        raise PermissionError("Rejected videos cannot be approved or uploaded.")
+    storage_key = str(job.get("review_video_storage_key") or job.get("video_storage_key") or "").strip()
+    if not storage_key and not job.get("video_local_path"):
+        raise ValueError("Rendered video storage key is missing for this review job.")
+
+    now = utc_now()
+    final_title = (title if title is not None else job.get("title") or "").strip()[:95]
+    final_desc = (description if description is not None else job.get("description") or "").strip()[:4900]
+    final_tags = tags if tags is not None else (job.get("tags") or [])
+    final_privacy = (privacy_status or job.get("privacy_status") or "public").strip().lower()
+    if final_privacy not in ("public", "unlisted", "private"):
+        raise ValueError("privacy_status must be public, unlisted, or private.")
+
+    # Conditional transition prevents duplicate approval race conditions
+    if supabase_scheduler_available():
+        rows = _sb_rest(
+            "PATCH",
+            JOBS_TABLE,
+            params={"id": f"eq.{job_id}", "status": "eq.pending_review"},
+            payload={
+                "status": "approved",
+                "title": final_title,
+                "description": final_desc,
+                "tags_json": json.dumps(final_tags, ensure_ascii=False),
+                "privacy_status": final_privacy,
+                "reviewed_at": now,
+                "approved_at": now,
+                "auto_publish": True,
+                "updated_at": now,
+            },
+            prefer="return=representation",
+        )
+        if not rows:
+            raise PermissionError(f"Job {job_id} was already reviewed or changed state.")
+        approved_job = _normalize_job_row(rows[0])
+    else:
+        with get_conn() as conn:
+            cur = conn.execute(
+                """
+                UPDATE cloud_scheduled_jobs
+                SET status = 'approved', title = ?, description = ?, tags_json = ?,
+                    privacy_status = ?, reviewed_at = ?, approved_at = ?, auto_publish = 1, updated_at = ?
+                WHERE id = ? AND status = 'pending_review'
+                """,
+                (final_title, final_desc, json.dumps(final_tags, ensure_ascii=False), final_privacy, now, now, now, job_id),
+            )
+            if cur.rowcount != 1:
+                raise PermissionError(f"Job {job_id} was already reviewed or changed state.")
+        approved_job = get_job(job_id) or job
+
+    upload_job = create_scheduled_job(
+        job_type="review_upload",
+        scheduled_for_iso=now,
+        timezone_name=approved_job.get("timezone") or DEFAULT_TIMEZONE,
+        project_id=approved_job.get("project_id") or "",
+        title=final_title,
+        description=final_desc,
+        tags=final_tags,
+        category=approved_job.get("category") or "Minecraft Mysteries",
+        privacy_status=final_privacy,
+        auto_publish=True,
+        video_storage_key=storage_key,
+        review_video_storage_key=storage_key,
+        thumbnail_storage_key=approved_job.get("thumbnail_storage_key") or "",
+        duration_sec=float(approved_job.get("duration_sec") or 0.0),
+        video_local_path=approved_job.get("video_local_path") or "",
+        status="approved",
+        parent_job_id=job_id,
+        approved_at=now,
+        reviewed_at=now,
+        generated_at=approved_job.get("generated_at"),
+        idempotency_key=f"review_upload:{job_id}",
+    )
+    return {"review_job": approved_job, "upload_job": upload_job}
+
+
+def reject_review_job(job_id: str, reason: str = "") -> dict[str, Any]:
+    """Reject a pending_review job and queue up to max_replacements automatic regenerations."""
+    job = get_job(job_id)
+    if not job:
+        raise ValueError(f"Review job {job_id} not found.")
+    if job["status"] != "pending_review":
+        raise PermissionError(f"Job {job_id} cannot be rejected from status '{job['status']}'.")
+
+    now = utc_now()
+    clean_reason = str(reason or "").strip()[:500] or "Rejected during video review"
+    next_count = int(job.get("replacement_count") or 0) + 1
+    max_rep = int(job.get("max_replacements") or MAX_REVIEW_REPLACEMENTS)
+    root_id = str(job.get("parent_job_id") or job_id)
+    prev_topics = list(job.get("previous_topics") or [])
+    if job.get("title"):
+        prev_topics.append(f"{job['title']} (Rejected: {clean_reason[:120]})")
+    prev_topics = prev_topics[-20:]
+
+    limit_reached = next_count >= max_rep
+    new_status = "review_limit_reached" if limit_reached else "rejected"
+
+    if supabase_scheduler_available():
+        rows = _sb_rest(
+            "PATCH",
+            JOBS_TABLE,
+            params={"id": f"eq.{job_id}", "status": "eq.pending_review"},
+            payload={
+                "status": new_status,
+                "rejection_reason": clean_reason,
+                "replacement_count": next_count,
+                "previous_topics_json": json.dumps(prev_topics, ensure_ascii=False),
+                "reviewed_at": now,
+                "approved_at": None,
+                "auto_publish": False,
+                "updated_at": now,
+            },
+            prefer="return=representation",
+        )
+        if not rows:
+            raise PermissionError(f"Job {job_id} was already reviewed or changed state.")
+        rejected_job = _normalize_job_row(rows[0])
+    else:
+        with get_conn() as conn:
+            cur = conn.execute(
+                """
+                UPDATE cloud_scheduled_jobs
+                SET status = ?, rejection_reason = ?, replacement_count = ?, previous_topics_json = ?,
+                    reviewed_at = ?, approved_at = NULL, auto_publish = 0, updated_at = ?
+                WHERE id = ? AND status = 'pending_review'
+                """,
+                (new_status, clean_reason, next_count, json.dumps(prev_topics, ensure_ascii=False), now, now, job_id),
+            )
+            if cur.rowcount != 1:
+                raise PermissionError(f"Job {job_id} was already reviewed or changed state.")
+        rejected_job = get_job(job_id) or job
+
+    replacement_job = None
+    if not limit_reached:
+        replacement_job = create_scheduled_job(
+            job_type="daily_short",
+            scheduled_for_iso=now,
+            timezone_name=rejected_job.get("timezone") or DEFAULT_TIMEZONE,
+            title=f"Replacement #{next_count} ({rejected_job.get('category') or 'Short'})",
+            category=rejected_job.get("category") or "Minecraft Mysteries",
+            privacy_status=rejected_job.get("privacy_status") or "public",
+            auto_publish=False,
+            status="scheduled",
+            parent_job_id=root_id,
+            replacement_count=next_count,
+            max_replacements=max_rep,
+            previous_topics=prev_topics,
+            idempotency_key=f"regen:{root_id}:{next_count}",
+        )
+    return {
+        "rejected_job": rejected_job,
+        "replacement_job": replacement_job,
+        "limit_reached": limit_reached,
+        "replacement_count": next_count,
+        "max_replacements": max_rep,
+    }
+
+
 def upload_render_for_cloud_worker(project_id: str, video_path: Path) -> str:
     """Upload a finished MP4 to Supabase Storage `renders/<project_id>.mp4` (chunked >16 MB) for cloud upload."""
     creds = _supabase_creds()
@@ -579,6 +842,22 @@ def upload_render_for_cloud_worker(project_id: str, video_path: Path) -> str:
     st = video_path.stat()
     with httpx.Client(timeout=180.0) as client:
         ok = _upload_one_file(client, url, key, video_path, "renders", rel, st.st_size, int(st.st_mtime))
+    return f"renders/{rel}" if ok else ""
+
+
+def upload_thumbnail_for_cloud_worker(project_id: str, thumb_path: Path) -> str:
+    """Upload a thumbnail JPG to Supabase Storage `renders/<project_id>_thumb.jpg`."""
+    creds = _supabase_creds()
+    if creds is None or not thumb_path.exists():
+        return ""
+    from backend.services.supabase_backup import _ensure_bucket, _upload_one_file
+
+    url, key = creds
+    _ensure_bucket(url, key)
+    rel = f"{project_id}_thumb.jpg"
+    st = thumb_path.stat()
+    with httpx.Client(timeout=60.0) as client:
+        ok = _upload_one_file(client, url, key, thumb_path, "renders", rel, st.st_size, int(st.st_mtime))
     return f"renders/{rel}" if ok else ""
 
 

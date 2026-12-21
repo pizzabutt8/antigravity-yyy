@@ -301,11 +301,19 @@ async def run_full_autonomous_cycle(
     max_attempts: int = 4,
     wait_for_completion: bool = False,
     publish_mode: str = "auto",
+    avoid_topics: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run Nova -> Echo -> Max (auto-retrying whenever a script is rejected) -> Pixel -> Mika/Rio -> Vex -> Omar -> Gallery."""
     from backend.db import set_setting
     cat = category or get_setting("selected_category", "Minecraft Mysteries")
     rejection_feedback = ""
+    if avoid_topics:
+        cleaned_avoid = [str(t).strip() for t in avoid_topics if str(t).strip()]
+        if cleaned_avoid:
+            rejection_feedback = (
+                "IMPORTANT — User rejected previous videos. Pick a completely DIFFERENT topic and creative angle. "
+                "Do NOT reuse any of these rejected topics/ideas: " + " | ".join(cleaned_avoid[-8:])
+            )
     start_epoch = _CANCEL_EPOCH
 
     for attempt in range(1, max_attempts + 1):
@@ -581,7 +589,8 @@ async def _daily_cron_job() -> None:
     log_activity("System", f"Daily Auto-Studio triggered ({cat})")
     with get_conn() as conn:
         conn.execute("UPDATE schedule_config SET last_run_at = ?, updated_at = ? WHERE id = 'daily'", (utc_now(), utc_now()))
-    await run_full_autonomous_cycle(category=cat, auto_publish=bool(cfg["auto_publish"]))
+    # Mandatory review: scheduled daily runs generate into Gallery/Review, never auto-publish.
+    await run_full_autonomous_cycle(category=cat, auto_publish=False)
 
 
 def sync_daily_scheduler() -> dict[str, Any]:

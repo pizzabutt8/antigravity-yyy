@@ -8,13 +8,16 @@ import { ImagePackView } from './components/ImagePackView';
 import { LeftSidebar } from './components/LeftSidebar';
 import { ScheduleView } from './components/ScheduleView';
 import { ActiveTab, TopNav } from './components/TopNav';
+import { VideoReviewView } from './components/VideoReviewView';
 import { VidIQView } from './components/VidIQView';
 import { VirtualOffice } from './components/VirtualOffice';
 import { WorkerCards } from './components/WorkerCards';
+import { CloudDashboard } from './CloudDashboard';
 import { ProjectItem, StudioState } from './types';
 
 export function App() {
   const [state, setState] = useState<StudioState | null>(null);
+  const [cloudMode, setCloudMode] = useState(false);
   const [activeTab, setActiveTab] = useState<ActiveTab>('studio');
   const [galleryTab, setGalleryTab] = useState<'gallery' | 'in_progress' | 'rejected'>('gallery');
   const [selectedProject, setSelectedProject] = useState<ProjectItem | null>(null);
@@ -25,23 +28,33 @@ export function App() {
   const refreshState = async () => {
     const s = await api.getState();
     setState(s);
+    setCloudMode(false);
   };
 
   useEffect(() => {
-    refreshState().catch(() => {});
-    const es = new EventSource('/api/events');
-    es.onmessage = (ev) => {
-      try {
-        const next: StudioState = JSON.parse(ev.data);
-        setState(next);
-        setSelectedProject((prev) =>
-          prev ? next.projects.find((p) => p.id === prev.id) || prev : null
-        );
-      } catch {
-        // ignore parse glitch
-      }
+    let es: EventSource | null = null;
+    refreshState()
+      .then(() => {
+        es = new EventSource('/api/events');
+        es.onmessage = (ev) => {
+          try {
+            const next: StudioState = JSON.parse(ev.data);
+            setState(next);
+            setSelectedProject((prev) =>
+              prev ? next.projects.find((p) => p.id === prev.id) || prev : null
+            );
+          } catch {
+            // ignore parse glitch
+          }
+        };
+      })
+      .catch(() => {
+        // When deployed on Cloudflare Pages (Worker-only control plane), fall back to CloudDashboard
+        setCloudMode(true);
+      });
+    return () => {
+      if (es) es.close();
     };
-    return () => es.close();
   }, []);
 
   const handleRunPipeline = async (customTopic = '') => {
@@ -101,6 +114,10 @@ export function App() {
       setPublishingId(null);
     }
   };
+
+  if (cloudMode) {
+    return <CloudDashboard />;
+  }
 
   if (!state) {
     return (
@@ -200,6 +217,7 @@ export function App() {
         </main>
       )}
 
+      {activeTab === 'review' && <VideoReviewView />}
       {activeTab === 'gallery' && (
         <div className="p-5 max-w-7xl mx-auto w-full">
           <div className="flex items-center justify-between mb-4">

@@ -84,6 +84,8 @@ class CloudSchedulerTests(unittest.TestCase):
             project_id="proj_claim",
             title="Atomic Test",
             auto_publish=True,
+            approved_at=past_iso,
+            status="approved",
         )
         w1 = cs.claim_due_jobs("worker-1", limit=3)
         w2 = cs.claim_due_jobs("worker-2", limit=3)
@@ -137,6 +139,8 @@ class CloudSchedulerTests(unittest.TestCase):
             project_id="proj_missing",
             title="Missing MP4",
             auto_publish=True,
+            approved_at=past_iso,
+            status="approved",
         )
         summary = asyncio.run(process_due_jobs("test-worker", max_jobs=3))
         self.assertEqual(summary["failed"], 1)

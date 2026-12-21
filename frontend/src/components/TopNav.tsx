@@ -12,6 +12,7 @@ import {
 
 export type ActiveTab =
   | 'studio'
+  | 'review'
   | 'gallery'
   | 'images'
   | 'gameplay'
@@ -41,6 +42,7 @@ export const TopNav: React.FC<TopNavProps> = ({
 }) => {
   const tabs: Array<{ id: ActiveTab; label: string; icon: React.ReactNode; badge?: string | number }> = [
     { id: 'studio', label: 'Studio', icon: <Sparkles className="w-3.5 h-3.5" /> },
+    { id: 'review', label: 'Review', icon: <Film className="w-3.5 h-3.5" /> },
     { id: 'gallery', label: 'Gallery', icon: <Film className="w-3.5 h-3.5" />, badge: galleryCount },
     { id: 'images', label: 'Image Pack', icon: <Images className="w-3.5 h-3.5" />, badge: imageCount },
     { id: 'gameplay', label: 'Parkour BG', icon: <Gamepad2 className="w-3.5 h-3.5" />, badge: gameplayCount },

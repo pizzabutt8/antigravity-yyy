@@ -42,11 +42,150 @@ function json(data, status, request, env) {
   });
 }
 
+function timingSafeEqual(a, b) {
+  const s1 = String(a || "");
+  const s2 = String(b || "");
+  if (s1.length !== s2.length || s1.length === 0) return false;
+  let diff = 0;
+  for (let i = 0; i < s1.length; i += 1) {
+    diff |= s1.charCodeAt(i) ^ s2.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 function requireAdmin(request, env) {
   const expected = (env.ADMIN_API_TOKEN || "").trim();
-  if (!expected) return true; // Optional: open if ADMIN_API_TOKEN is not configured
+  if (!expected) return true; // Legacy endpoints keep existing behavior unless ADMIN_API_TOKEN is set
   const auth = request.headers.get("Authorization") || "";
-  return auth === `Bearer ${expected}`;
+  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  return timingSafeEqual(token, expected);
+}
+
+/**
+ * STRICT fail-closed admin check for ALL /api/review* endpoints.
+ * Returns null if authorized, or a Response (503 if token unset, 401 if invalid).
+ */
+function requireStrictReviewAdmin(request, env, allowQueryToken = false) {
+  const expected = (env.ADMIN_API_TOKEN || "").trim();
+  if (!expected) {
+    return json(
+      {
+        error: "ADMIN_API_TOKEN is not configured on this Cloudflare Worker. Set it via `npx wrangler secret put ADMIN_API_TOKEN` before using Video Review endpoints.",
+        code: "admin_token_not_configured",
+      },
+      503,
+      request,
+      env
+    );
+  }
+  const auth = request.headers.get("Authorization") || "";
+  let token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  if (!token && allowQueryToken) {
+    const reqUrl = new URL(request.url);
+    token = (reqUrl.searchParams.get("token") || "").trim();
+  }
+  if (!timingSafeEqual(token, expected)) {
+    return json({ error: "Unauthorized: valid Admin API token required.", code: "unauthorized" }, 401, request, env);
+  }
+  return null;
+}
+
+const VALID_JOB_ID = /^[a-zA-Z0-9_-]{4,80}$/;
+
+function parseJsonArray(raw) {
+  try {
+    const arr = typeof raw === "string" ? JSON.parse(raw) : raw;
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function normalizeReviewJob(row) {
+  if (!row) return null;
+  return {
+    ...row,
+    tags: parseJsonArray(row.tags_json),
+    previous_topics: parseJsonArray(row.previous_topics_json),
+    auto_publish: Boolean(row.auto_publish),
+    replacement_count: Number(row.replacement_count || 0),
+    max_replacements: Number(row.max_replacements || 3),
+    duration_sec: Number(row.duration_sec || 0),
+  };
+}
+
+async function streamSupabaseRender(env, storageKey, rangeHeader) {
+  const cfg = supabaseConfig(env);
+  if (!cfg) return new Response("Supabase not configured", { status: 500 });
+  const cleanKey = String(storageKey || "").replace(/^\/+/, "");
+  if (!cleanKey.startsWith("renders/") || cleanKey.includes("..")) {
+    return new Response("Invalid render storage key", { status: 400 });
+  }
+
+  // 1. Try direct single-object MP4 first (supports HTTP Range requests natively!)
+  const headers = { apikey: cfg.key, Authorization: `Bearer ${cfg.key}` };
+  if (rangeHeader) headers.Range = rangeHeader;
+  const direct = await fetch(
+    `${cfg.url}/storage/v1/object/${IMAGE_BUCKET}/${encodeStorageKey(cleanKey)}`,
+    { headers }
+  );
+  if (direct.ok || direct.status === 206) {
+    const outHeaders = new Headers();
+    outHeaders.set("Content-Type", direct.headers.get("Content-Type") || "video/mp4");
+    outHeaders.set("Accept-Ranges", "bytes");
+    outHeaders.set("Cache-Control", "private, max-age=300");
+    for (const h of ["Content-Length", "Content-Range"]) {
+      const v = direct.headers.get(h);
+      if (v) outHeaders.set(h, v);
+    }
+    return { status: direct.status, headers: outHeaders, body: direct.body };
+  }
+
+  // 2. Fallback for chunked MP4 (>16 MB stored as `.manifest.json` + `.partNNN`)
+  const manifestRes = await fetch(
+    `${cfg.url}/storage/v1/object/${IMAGE_BUCKET}/${encodeStorageKey(`${cleanKey}.manifest.json`)}`,
+    { headers: { apikey: cfg.key, Authorization: `Bearer ${cfg.key}` } }
+  );
+  if (!manifestRes.ok) {
+    return { status: 404, error: "Rendered MP4 not found in Supabase Storage." };
+  }
+  const meta = await manifestRes.json();
+  const totalSize = Number(meta?.size || 0);
+  const parts = Number(meta?.parts || 0);
+  if (parts <= 0) {
+    return { status: 404, error: "Invalid chunk manifest for rendered MP4." };
+  }
+
+  const stream = new ReadableStream({
+    async start(controller) {
+      try {
+        for (let idx = 0; idx < parts; idx += 1) {
+          const partKey = `${cleanKey}.part${String(idx).padStart(3, "0")}`;
+          const pr = await fetch(
+            `${cfg.url}/storage/v1/object/${IMAGE_BUCKET}/${encodeStorageKey(partKey)}`,
+            { headers: { apikey: cfg.key, Authorization: `Bearer ${cfg.key}` } }
+          );
+          if (!pr.ok || !pr.body) {
+            throw new Error(`Missing video chunk ${partKey}`);
+          }
+          const reader = pr.body.getReader();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) controller.enqueue(value);
+          }
+        }
+        controller.close();
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+  });
+  const outHeaders = new Headers();
+  outHeaders.set("Content-Type", "video/mp4");
+  outHeaders.set("Cache-Control", "private, max-age=300");
+  if (totalSize > 0) outHeaders.set("Content-Length", String(totalSize));
+  return { status: 200, headers: outHeaders, body: stream };
 }
 
 function supabaseConfig(env) {
@@ -249,8 +388,10 @@ export default {
             service: "lapemint-cloud-api",
             runtime: "cloudflare-workers",
             render_free: true,
+            mandatory_review: true,
             supabase_configured: Boolean(supabaseConfig(env)),
             github_dispatch_configured: Boolean((env.GITHUB_DISPATCH_TOKEN || "").trim()),
+            admin_auth_configured: Boolean((env.ADMIN_API_TOKEN || "").trim()),
             timezone: env.DEFAULT_TIMEZONE || "Asia/Kolkata",
           },
           200,
@@ -305,9 +446,8 @@ export default {
         if (typeof body.auto_approve_scripts === "boolean") {
           patch.auto_approve_scripts = body.auto_approve_scripts;
         }
-        if (typeof body.auto_publish === "boolean") {
-          patch.auto_publish = body.auto_publish;
-        }
+        // Mandatory human review: auto_publish is always enforced false on schedule config.
+        patch.auto_publish = false;
         if (Array.isArray(body.categories)) {
           patch.categories_json = JSON.stringify(body.categories);
         }
@@ -356,6 +496,10 @@ export default {
           body.idempotency_key ||
           `${jobType}:${body.project_id || "auto"}:${new Date(scheduledFor).toISOString().slice(0, 16)}`;
 
+        // Mandatory video review: scheduled jobs NEVER bypass human review.
+        const initialStatus = jobType === "daily_short" ? "scheduled" : "pending_review";
+        const storageKey = body.video_storage_key || "";
+
         const payload = {
           id: jobId,
           idempotency_key: idempotencyKey,
@@ -366,11 +510,12 @@ export default {
           tags_json: JSON.stringify(Array.isArray(body.tags) ? body.tags : []),
           category: body.category || "Minecraft Mysteries",
           privacy_status: privacy,
-          auto_publish: Boolean(body.auto_publish),
-          video_storage_key: body.video_storage_key || "",
+          auto_publish: false,
+          video_storage_key: storageKey,
+          review_video_storage_key: body.review_video_storage_key || storageKey,
           timezone: body.timezone || env.DEFAULT_TIMEZONE || "Asia/Kolkata",
           scheduled_for: new Date(scheduledFor).toISOString(),
-          status: "scheduled",
+          status: initialStatus,
           updated_at: new Date().toISOString(),
         };
 
@@ -439,6 +584,330 @@ export default {
         const body = await request.json().catch(() => ({}));
         const result = await dispatchGitHubWorker(env, Boolean(body.dry_run));
         return json({ ok: true, ...result }, 202, request, env);
+      }
+
+      // ──────────────────────────────────────────────────────────────────
+      // Protected Video Review & Approval Endpoints (STRICT ADMIN AUTH)
+      // ──────────────────────────────────────────────────────────────────
+      if (request.method === "GET" && path === "/api/review-queue") {
+        const authErr = requireStrictReviewAdmin(request, env);
+        if (authErr) return authErr;
+
+        const [jobsRaw, runsRaw, cfgRaw] = await Promise.all([
+          sbFetch(env, "cloud_scheduled_jobs?select=*&order=updated_at.desc&limit=100"),
+          sbFetch(env, "cloud_job_runs?select=*&order=started_at.desc&limit=60"),
+          sbFetch(env, "cloud_schedule_config?id=eq.daily&select=daily_time_local,timezone,privacy_status,enabled,auto_publish"),
+        ]);
+        const jobs = (jobsRaw || []).map(normalizeReviewJob);
+        const sections = {
+          generating: jobs.filter(
+            (j) => j.job_type === "daily_short" && ["scheduled", "queued", "processing", "retry_pending"].includes(j.status)
+          ),
+          pending_review: jobs.filter((j) => j.status === "pending_review"),
+          approved_uploading: jobs.filter(
+            (j) =>
+              (j.job_type === "review_upload" || j.job_type === "publish_project") &&
+              ["approved", "queued", "processing", "uploading", "retry_pending", "failed"].includes(j.status) &&
+              !j.youtube_video_id
+          ),
+          published: jobs.filter((j) => j.status === "completed" && Boolean(j.youtube_video_id)),
+          rejected: jobs.filter((j) => ["rejected", "review_limit_reached"].includes(j.status)),
+        };
+        return json(
+          {
+            ok: true,
+            mandatory_review: true,
+            schedule: cfgRaw?.[0] || null,
+            counts: {
+              generating: sections.generating.length,
+              pending_review: sections.pending_review.length,
+              approved_uploading: sections.approved_uploading.length,
+              published: sections.published.length,
+              rejected: sections.rejected.length,
+            },
+            sections,
+            runs: runsRaw || [],
+          },
+          200,
+          request,
+          env
+        );
+      }
+
+      const reviewVideoMatch = path.match(/^\/api\/review\/([^/]+)\/video$/);
+      if (request.method === "GET" && reviewVideoMatch) {
+        const authErr = requireStrictReviewAdmin(request, env, true);
+        if (authErr) return authErr;
+
+        const jobId = decodeURIComponent(reviewVideoMatch[1]);
+        if (!VALID_JOB_ID.test(jobId)) return json({ error: "Invalid job ID." }, 400, request, env);
+        const rows = await sbFetch(
+          env,
+          `cloud_scheduled_jobs?id=eq.${encodeURIComponent(jobId)}&select=id,review_video_storage_key,video_storage_key,status&limit=1`
+        );
+        const job = rows?.[0];
+        if (!job) return json({ error: "Review job not found." }, 404, request, env);
+        const storageKey = job.review_video_storage_key || job.video_storage_key || "";
+        if (!storageKey) return json({ error: "No stored MP4 for this job." }, 404, request, env);
+
+        const streamed = await streamSupabaseRender(env, storageKey, request.headers.get("Range"));
+        if (streamed.error) return json({ error: streamed.error }, streamed.status || 404, request, env);
+        const hdrs = new Headers(streamed.headers);
+        const cors = corsHeaders(request, env);
+        Object.entries(cors).forEach(([k, v]) => hdrs.set(k, v));
+        return new Response(streamed.body, { status: streamed.status, headers: hdrs });
+      }
+
+      const reviewApproveMatch = path.match(/^\/api\/review\/([^/]+)\/approve$/);
+      if (request.method === "POST" && reviewApproveMatch) {
+        const authErr = requireStrictReviewAdmin(request, env);
+        if (authErr) return authErr;
+
+        const jobId = decodeURIComponent(reviewApproveMatch[1]);
+        if (!VALID_JOB_ID.test(jobId)) return json({ error: "Invalid job ID." }, 400, request, env);
+        const body = await request.json().catch(() => ({}));
+
+        const rows = await sbFetch(env, `cloud_scheduled_jobs?id=eq.${encodeURIComponent(jobId)}&limit=1`);
+        const job = rows?.[0];
+        if (!job) return json({ error: "Review job not found." }, 404, request, env);
+        if (job.status !== "pending_review") {
+          return json(
+            { error: `Job cannot be approved from status '${job.status}'. Only pending_review videos can be approved.` },
+            409,
+            request,
+            env
+          );
+        }
+        if (job.rejection_reason) {
+          return json({ error: "Rejected videos can never be uploaded to YouTube." }, 409, request, env);
+        }
+        const storageKey = String(job.review_video_storage_key || job.video_storage_key || "").trim();
+        if (!storageKey) {
+          return json({ error: "No persistent Supabase Storage MP4 is attached to this job." }, 400, request, env);
+        }
+
+        const now = new Date().toISOString();
+        const finalTitle = (typeof body.title === "string" && body.title.trim() ? body.title.trim() : job.title || "Lapemint Short").slice(0, 95);
+        const finalDesc = (typeof body.description === "string" ? body.description.trim() : job.description || `${finalTitle} #shorts`).slice(0, 4900);
+        const finalTags = Array.isArray(body.tags)
+          ? body.tags.map((t) => String(t).trim().replace(/^#/, "")).filter(Boolean).slice(0, 20)
+          : parseJsonArray(job.tags_json);
+        const finalPrivacy = VALID_PRIVACY.has(body.privacy_status)
+          ? body.privacy_status
+          : (VALID_PRIVACY.has(job.privacy_status) ? job.privacy_status : "public");
+
+        // Atomic state transition prevents duplicate approvals from racing requests
+        const updatedRows = await sbFetch(
+          env,
+          `cloud_scheduled_jobs?id=eq.${encodeURIComponent(jobId)}&status=eq.pending_review`,
+          {
+            method: "PATCH",
+            headers: { Prefer: "return=representation" },
+            body: JSON.stringify({
+              status: "approved",
+              title: finalTitle,
+              description: finalDesc,
+              tags_json: JSON.stringify(finalTags),
+              privacy_status: finalPrivacy,
+              reviewed_at: now,
+              approved_at: now,
+              auto_publish: true,
+              updated_at: now,
+            }),
+          }
+        );
+        if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
+          return json({ error: "Job was already approved, rejected, or modified by another request." }, 409, request, env);
+        }
+
+        // Create EXACTLY ONE separate YouTube upload job (deterministic idempotency_key!)
+        const uploadIdem = `review_upload:${jobId}`;
+        const existingUpload = await sbFetch(
+          env,
+          `cloud_scheduled_jobs?idempotency_key=eq.${encodeURIComponent(uploadIdem)}&limit=1`
+        );
+        let uploadJob = existingUpload?.[0] || null;
+        if (!uploadJob) {
+          const uploadPayload = {
+            id: makeId("job"),
+            idempotency_key: uploadIdem,
+            job_type: "review_upload",
+            project_id: job.project_id || "",
+            title: finalTitle,
+            description: finalDesc,
+            tags_json: JSON.stringify(finalTags),
+            category: job.category || "Minecraft Mysteries",
+            privacy_status: finalPrivacy,
+            auto_publish: true,
+            video_storage_key: storageKey,
+            review_video_storage_key: storageKey,
+            thumbnail_storage_key: job.thumbnail_storage_key || "",
+            duration_sec: Number(job.duration_sec || 0),
+            timezone: job.timezone || env.DEFAULT_TIMEZONE || "Asia/Kolkata",
+            scheduled_for: now,
+            status: "approved",
+            parent_job_id: jobId,
+            reviewed_at: now,
+            approved_at: now,
+            generated_at: job.generated_at || null,
+            updated_at: now,
+          };
+          const createdRows = await sbFetch(env, "cloud_scheduled_jobs?on_conflict=idempotency_key", {
+            method: "POST",
+            headers: { Prefer: "resolution=ignore-duplicates,return=representation" },
+            body: JSON.stringify(uploadPayload),
+          });
+          uploadJob = createdRows?.[0] || uploadPayload;
+        }
+
+        // Trigger cloud worker immediately (non-fatal if dispatch temporarily fails; cron will claim it)
+        let dispatched = false;
+        let dispatchError = "";
+        try {
+          await dispatchGitHubWorker(env, false);
+          dispatched = true;
+        } catch (err) {
+          dispatchError = err instanceof Error ? err.message : String(err);
+        }
+
+        return json(
+          {
+            ok: true,
+            review_job: normalizeReviewJob(updatedRows[0]),
+            upload_job: normalizeReviewJob(uploadJob),
+            dispatched,
+            dispatch_error: dispatchError,
+          },
+          200,
+          request,
+          env
+        );
+      }
+
+      const reviewRejectMatch = path.match(/^\/api\/review\/([^/]+)\/reject$/);
+      if (request.method === "POST" && reviewRejectMatch) {
+        const authErr = requireStrictReviewAdmin(request, env);
+        if (authErr) return authErr;
+
+        const jobId = decodeURIComponent(reviewRejectMatch[1]);
+        if (!VALID_JOB_ID.test(jobId)) return json({ error: "Invalid job ID." }, 400, request, env);
+        const body = await request.json().catch(() => ({}));
+        const reason = String(body.reason || "").trim().slice(0, 500) || "Rejected during video review";
+
+        const rows = await sbFetch(env, `cloud_scheduled_jobs?id=eq.${encodeURIComponent(jobId)}&limit=1`);
+        const job = rows?.[0];
+        if (!job) return json({ error: "Review job not found." }, 404, request, env);
+        if (job.status !== "pending_review") {
+          return json(
+            { error: `Job cannot be rejected from status '${job.status}'. Only pending_review videos can be rejected.` },
+            409,
+            request,
+            env
+          );
+        }
+
+        const now = new Date().toISOString();
+        const nextCount = Number(job.replacement_count || 0) + 1;
+        const maxRep = Number(job.max_replacements || 3);
+        const rootId = job.parent_job_id || jobId;
+        const prevTopics = parseJsonArray(job.previous_topics_json);
+        if (job.title) prevTopics.push(`${job.title} (Rejected: ${reason.slice(0, 120)})`);
+        const trimmedTopics = prevTopics.slice(-20);
+        const limitReached = nextCount >= maxRep;
+        const nextStatus = limitReached ? "review_limit_reached" : "rejected";
+
+        const updatedRows = await sbFetch(
+          env,
+          `cloud_scheduled_jobs?id=eq.${encodeURIComponent(jobId)}&status=eq.pending_review`,
+          {
+            method: "PATCH",
+            headers: { Prefer: "return=representation" },
+            body: JSON.stringify({
+              status: nextStatus,
+              rejection_reason: reason,
+              replacement_count: nextCount,
+              previous_topics_json: JSON.stringify(trimmedTopics),
+              reviewed_at: now,
+              approved_at: null,
+              auto_publish: false,
+              updated_at: now,
+            }),
+          }
+        );
+        if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
+          return json({ error: "Job was already reviewed or modified by another request." }, 409, request, env);
+        }
+
+        let replacementJob = null;
+        let dispatched = false;
+        let dispatchError = "";
+        if (!limitReached) {
+          const regenPayload = {
+            id: makeId("job"),
+            idempotency_key: `regen:${rootId}:${nextCount}`,
+            job_type: "daily_short",
+            project_id: "",
+            title: `Replacement #${nextCount} (${job.category || "Short"})`,
+            description: "",
+            tags_json: "[]",
+            category: job.category || "Minecraft Mysteries",
+            privacy_status: VALID_PRIVACY.has(job.privacy_status) ? job.privacy_status : "public",
+            auto_publish: false,
+            video_storage_key: "",
+            review_video_storage_key: "",
+            timezone: job.timezone || env.DEFAULT_TIMEZONE || "Asia/Kolkata",
+            scheduled_for: now,
+            status: "scheduled",
+            parent_job_id: rootId,
+            replacement_count: nextCount,
+            max_replacements: maxRep,
+            previous_topics_json: JSON.stringify(trimmedTopics),
+            updated_at: now,
+          };
+          const createdRows = await sbFetch(env, "cloud_scheduled_jobs?on_conflict=idempotency_key", {
+            method: "POST",
+            headers: { Prefer: "resolution=ignore-duplicates,return=representation" },
+            body: JSON.stringify(regenPayload),
+          });
+          replacementJob = createdRows?.[0] || regenPayload;
+          try {
+            await dispatchGitHubWorker(env, false);
+            dispatched = true;
+          } catch (err) {
+            dispatchError = err instanceof Error ? err.message : String(err);
+          }
+        }
+
+        return json(
+          {
+            ok: true,
+            rejected_job: normalizeReviewJob(updatedRows[0]),
+            replacement_job: normalizeReviewJob(replacementJob),
+            limit_reached: limitReached,
+            replacement_count: nextCount,
+            max_replacements: maxRep,
+            dispatched,
+            dispatch_error: dispatchError,
+          },
+          200,
+          request,
+          env
+        );
+      }
+
+      const reviewDetailMatch = path.match(/^\/api\/review\/([^/]+)$/);
+      if (request.method === "GET" && reviewDetailMatch) {
+        const authErr = requireStrictReviewAdmin(request, env);
+        if (authErr) return authErr;
+
+        const jobId = decodeURIComponent(reviewDetailMatch[1]);
+        if (!VALID_JOB_ID.test(jobId)) return json({ error: "Invalid job ID." }, 400, request, env);
+        const [rows, runs] = await Promise.all([
+          sbFetch(env, `cloud_scheduled_jobs?id=eq.${encodeURIComponent(jobId)}&limit=1`),
+          sbFetch(env, `cloud_job_runs?job_id=eq.${encodeURIComponent(jobId)}&order=started_at.desc&limit=20`),
+        ]);
+        if (!rows || rows.length === 0) return json({ error: "Review job not found." }, 404, request, env);
+        return json({ ok: true, job: normalizeReviewJob(rows[0]), runs: runs || [] }, 200, request, env);
       }
 
       // ──────────────────────────────────────────────────────────────────
