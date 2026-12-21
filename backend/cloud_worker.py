@@ -23,8 +23,10 @@ from backend.db import get_conn, init_db, log_activity, utc_now
 from backend.services.cloud_scheduler import (
     cancel_job,
     claim_due_jobs,
+    claim_job_by_id,
     download_render_for_cloud_worker,
     enqueue_due_daily_job,
+    enqueue_manual_generation_job,
     is_permanent_upload_error,
     record_job_run,
     retry_backoff_seconds,
@@ -254,10 +256,20 @@ async def _execute_daily_short_job(job: dict[str, Any], worker_id: str) -> dict[
     }
 
 
-async def process_due_jobs(worker_id: str, max_jobs: int = 3, dry_run: bool = False) -> dict[str, Any]:
+async def process_due_jobs(
+    worker_id: str,
+    max_jobs: int = 3,
+    dry_run: bool = False,
+    *,
+    generate_now: bool = False,
+    idempotency_key: str = "",
+    category: str = "",
+) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "worker_id": worker_id,
+        "mode": "manual_generate" if generate_now else "scheduled_queue",
         "enqueued_daily": None,
+        "enqueued_manual": None,
         "claimed": 0,
         "completed": 0,
         "retried": 0,
@@ -265,9 +277,26 @@ async def process_due_jobs(worker_id: str, max_jobs: int = 3, dry_run: bool = Fa
         "results": [],
     }
 
-    enqueued = enqueue_due_daily_job(grace_hours=6)
-    if enqueued:
-        summary["enqueued_daily"] = enqueued["id"]
+    manual_job: dict[str, Any] | None = None
+    if generate_now:
+        gh_run_id = os.getenv("GITHUB_RUN_ID", "").strip()
+        manual_key = (idempotency_key or "").strip() or (
+            f"manual:gha:{gh_run_id}" if gh_run_id else f"manual:local:{uuid.uuid4().hex[:12]}"
+        )
+        manual_job = enqueue_manual_generation_job(
+            category=category,
+            idempotency_key=manual_key,
+        )
+        summary["enqueued_manual"] = manual_job["id"]
+        print(
+            f"[cloud_worker] Manual generation job ready: id={manual_job['id']} "
+            f"status={manual_job['status']} idempotency_key={manual_key}",
+            flush=True,
+        )
+    else:
+        enqueued = enqueue_due_daily_job(grace_hours=6)
+        if enqueued:
+            summary["enqueued_daily"] = enqueued["id"]
 
     if dry_run:
         await asyncio.to_thread(restore_media_files_sync)
@@ -292,7 +321,12 @@ async def process_due_jobs(worker_id: str, max_jobs: int = 3, dry_run: bool = Fa
         print(f"[cloud_worker] dry-run complete: {json.dumps(summary)}", flush=True)
         return summary
 
-    jobs = claim_due_jobs(worker_id=worker_id, limit=max_jobs, lease_seconds=1800)
+    if generate_now and manual_job is not None:
+        # Claim ONLY the single manual job created/resolved for this workflow_dispatch
+        claimed_one = claim_job_by_id(manual_job["id"], worker_id=worker_id, lease_seconds=1800)
+        jobs = [claimed_one] if claimed_one else []
+    else:
+        jobs = claim_due_jobs(worker_id=worker_id, limit=max_jobs, lease_seconds=1800)
     summary["claimed"] = len(jobs)
     if not jobs:
         print(f"[cloud_worker] ({worker_id}) No due scheduled jobs.", flush=True)
@@ -416,6 +450,13 @@ def main() -> None:
     parser.add_argument("--worker-id", default="", help="Unique worker identifier")
     parser.add_argument("--max-jobs", type=int, default=3, help="Max due jobs per run")
     parser.add_argument("--dry-run", action="store_true", help="Enqueue check only without uploading")
+    parser.add_argument(
+        "--generate-now",
+        action="store_true",
+        help="Immediately create and process ONE manual Short generation job into pending_review (ignores daily enabled flag).",
+    )
+    parser.add_argument("--idempotency-key", default="", help="Optional unique key for manual generation job")
+    parser.add_argument("--category", default="", help="Optional category override for manual generation")
     args = parser.parse_args()
 
     # Bootstrap DB & encrypted connectors from Supabase before claiming jobs
@@ -424,7 +465,16 @@ def main() -> None:
     initialize_connector_store()
 
     worker_id = _make_worker_id(args.worker_id)
-    asyncio.run(process_due_jobs(worker_id=worker_id, max_jobs=args.max_jobs, dry_run=args.dry_run))
+    asyncio.run(
+        process_due_jobs(
+            worker_id=worker_id,
+            max_jobs=1 if args.generate_now else args.max_jobs,
+            dry_run=args.dry_run,
+            generate_now=args.generate_now,
+            idempotency_key=args.idempotency_key,
+            category=args.category,
+        )
+    )
 
 
 if __name__ == "__main__":

@@ -409,6 +409,18 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ reason }),
     }),
+  generateVideoNow: (category = '', requestId = '') =>
+    req<{ ok: boolean; duplicate?: boolean; job: any; dispatched: boolean; dispatch_error?: string }>(
+      '/api/review/generate-now',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(category ? { category } : {}),
+          ...(requestId ? { request_id: requestId } : {}),
+        }),
+      }
+    ),
   reviewVideoUrl: (id: string) => {
     const token = getAdminToken();
     const qs = token ? `?token=${encodeURIComponent(token)}` : '';

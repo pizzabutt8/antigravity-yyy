@@ -96,6 +96,33 @@ export const CloudDashboard: React.FC = () => {
     }
   };
 
+  const generateNow = async () => {
+    if (
+      !window.confirm(
+        'Generate 1 new Short immediately? It will be placed in VIDEO REVIEW (never uploaded automatically).'
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const result = await api.generateVideoNow();
+      setMessage(
+        result.dispatched
+          ? `Manual generation started (${result.job?.id || ''}). Watch VIDEO REVIEW → GENERATING / PENDING REVIEW.`
+          : `Manual generation job queued (${result.job?.id || ''}).`
+      );
+      setTab('review');
+      await refresh();
+    } catch (e: any) {
+      setError(e.message || 'Failed to trigger manual generation (unlock with ADMIN_API_TOKEN first).');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const runNow = async () => {
     if (
       !window.confirm(
@@ -248,13 +275,22 @@ export const CloudDashboard: React.FC = () => {
                     Generates Shorts into VIDEO REVIEW automatically — never publishes without your explicit approval.
                   </p>
                 </div>
-                <button
-                  disabled={busy}
-                  onClick={runNow}
-                  className="rounded-lg bg-sky-500 px-3 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-40 cursor-pointer"
-                >
-                  Run worker now
-                </button>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    disabled={busy}
+                    onClick={generateNow}
+                    className="rounded-lg bg-amber-500 px-3 py-2 text-xs font-extrabold text-slate-950 hover:bg-amber-400 disabled:opacity-40 cursor-pointer"
+                  >
+                    Generate Video Now
+                  </button>
+                  <button
+                    disabled={busy}
+                    onClick={runNow}
+                    className="rounded-lg bg-sky-500 px-3 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-40 cursor-pointer"
+                  >
+                    Run worker now
+                  </button>
+                </div>
               </div>
               {schedule ? (
                 <div className="space-y-3">

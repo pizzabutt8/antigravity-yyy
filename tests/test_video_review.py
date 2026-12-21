@@ -246,6 +246,93 @@ class VideoReviewWorkflowTests(unittest.TestCase):
         self.assertEqual(up["youtube_video_id"], "")
         self.assertIsNotNone(up["next_retry_at"])
 
+    def test_manual_generate_now_works_when_daily_automation_disabled_and_deduplicates(self) -> None:
+        # Explicitly disable daily automation in schedule_config
+        with db.get_conn() as conn:
+            conn.execute(
+                "UPDATE schedule_config SET enabled = 0, auto_publish = 0 WHERE id = 'daily'"
+            )
+        self._seed_project("proj_manual_1", title="Manual Test Short")
+
+        async def fake_cycle(**kwargs):
+            self.assertFalse(kwargs["auto_publish"], "Manual generation must NEVER auto-publish")
+            return {"project_id": "proj_manual_1", "status": "completed"}
+
+        # First manual workflow_dispatch run creates & processes EXACTLY ONE job into pending_review
+        with mock.patch("backend.services.pipeline_runner.run_full_autonomous_cycle", side_effect=fake_cycle), \
+             mock.patch("backend.services.cloud_image_packs.sync_cloud_image_packs_to_sqlite", return_value={"ok": True}), \
+             mock.patch.object(cloud_worker, "upload_render_for_cloud_worker", return_value="renders/proj_manual_1.mp4"), \
+             mock.patch.object(cloud_worker, "upload_thumbnail_for_cloud_worker", return_value="renders/proj_manual_1_thumb.jpg"), \
+             mock.patch.object(cloud_worker, "upload_custom_video_to_youtube", new_callable=mock.AsyncMock) as mock_yt:
+            s1 = asyncio.run(
+                cloud_worker.process_due_jobs(
+                    worker_id="gha-manual-1",
+                    max_jobs=1,
+                    generate_now=True,
+                    idempotency_key="manual:gha:999001",
+                )
+            )
+            # Duplicate run with same workflow run ID must NOT create a second job or re-upload
+            s2 = asyncio.run(
+                cloud_worker.process_due_jobs(
+                    worker_id="gha-manual-1-retry",
+                    max_jobs=1,
+                    generate_now=True,
+                    idempotency_key="manual:gha:999001",
+                )
+            )
+
+        mock_yt.assert_not_called()
+        self.assertEqual(s1["mode"], "manual_generate")
+        self.assertEqual(s1["claimed"], 1)
+        self.assertEqual(s1["completed"], 1)
+        self.assertEqual(s1["enqueued_manual"], s2["enqueued_manual"])
+        self.assertEqual(s2["claimed"], 0)
+
+        listed = cloud_scheduler.list_scheduled_jobs()
+        self.assertEqual(len(listed["jobs"]), 1, "Duplicate workflow run must NOT create duplicate jobs")
+        saved = listed["jobs"][0]
+        self.assertEqual(saved["status"], "pending_review")
+        self.assertEqual(saved["idempotency_key"], "manual:gha:999001")
+        self.assertFalse(saved["auto_publish"])
+        self.assertEqual(saved["youtube_video_id"], "")
+        self.assertEqual(saved["review_video_storage_key"], "renders/proj_manual_1.mp4")
+
+    def test_manual_generate_does_not_claim_unrelated_due_jobs(self) -> None:
+        # Create an unrelated due job that should NOT be touched by manual --generate-now
+        other = cloud_scheduler.create_scheduled_job(
+            job_type="daily_short",
+            scheduled_for_iso="2026-01-01T00:00:00Z",
+            title="Unrelated Due Job",
+            idempotency_key="daily_short:2026-01-01",
+            auto_publish=False,
+        )
+        self._seed_project("proj_manual_only", title="Manual Only")
+
+        async def fake_cycle(**kwargs):
+            return {"project_id": "proj_manual_only", "status": "completed"}
+
+        with mock.patch("backend.services.pipeline_runner.run_full_autonomous_cycle", side_effect=fake_cycle), \
+             mock.patch("backend.services.cloud_image_packs.sync_cloud_image_packs_to_sqlite", return_value={"ok": True}), \
+             mock.patch.object(cloud_worker, "upload_render_for_cloud_worker", return_value="renders/proj_manual_only.mp4"), \
+             mock.patch.object(cloud_worker, "upload_thumbnail_for_cloud_worker", return_value=""):
+            summary = asyncio.run(
+                cloud_worker.process_due_jobs(
+                    worker_id="gha-manual-isolated",
+                    max_jobs=1,
+                    generate_now=True,
+                    idempotency_key="manual:gha:999002",
+                )
+            )
+
+        self.assertEqual(summary["claimed"], 1)
+        other_after = cloud_scheduler.get_job(other["id"])
+        assert other_after is not None
+        self.assertEqual(other_after["status"], "scheduled", "Unrelated job must stay untouched")
+        manual_after = cloud_scheduler.get_job(summary["enqueued_manual"])
+        assert manual_after is not None
+        self.assertEqual(manual_after["status"], "pending_review")
+
 
 if __name__ == "__main__":
     unittest.main()

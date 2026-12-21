@@ -221,7 +221,7 @@ async function sbFetch(env, path, init = {}) {
   return body;
 }
 
-async function dispatchGitHubWorker(env, dryRun = false) {
+async function dispatchGitHubWorker(env, dryRun = false, processQueueOnly = false) {
   const token = (env.GITHUB_DISPATCH_TOKEN || "").trim();
   const repo = env.GITHUB_REPO || "pizzabutt8/antigravity-yyy";
   const workflow = env.GITHUB_WORKFLOW_FILE || "lapemint-cloud-worker.yml";
@@ -242,7 +242,10 @@ async function dispatchGitHubWorker(env, dryRun = false) {
       },
       body: JSON.stringify({
         ref,
-        inputs: { dry_run: dryRun ? "true" : "false" },
+        inputs: {
+          dry_run: dryRun ? "true" : "false",
+          process_queue_only: processQueueOnly ? "true" : "false",
+        },
       }),
     }
   );
@@ -250,7 +253,14 @@ async function dispatchGitHubWorker(env, dryRun = false) {
     const text = await res.text();
     throw new Error(`GitHub dispatch HTTP ${res.status}: ${text.slice(0, 240)}`);
   }
-  return { dispatched: true, repo, workflow, ref, dry_run: dryRun };
+  return {
+    dispatched: true,
+    repo,
+    workflow,
+    ref,
+    dry_run: dryRun,
+    process_queue_only: processQueueOnly,
+  };
 }
 
 function makeId(prefix = "job") {
@@ -576,14 +586,111 @@ export default {
         return json({ ok: true, job: rows?.[0] || null }, 200, request, env);
       }
 
-      // Trigger GitHub Actions cloud worker on demand
+      // Trigger GitHub Actions cloud worker on demand (processes due queue / approved uploads)
       if (request.method === "POST" && path === "/api/cloud-jobs/run-due") {
         if (!requireAdmin(request, env)) {
           return json({ error: "Unauthorized" }, 401, request, env);
         }
         const body = await request.json().catch(() => ({}));
-        const result = await dispatchGitHubWorker(env, Boolean(body.dry_run));
+        const processQueueOnly = body.process_queue_only !== false;
+        const result = await dispatchGitHubWorker(env, Boolean(body.dry_run), processQueueOnly);
         return json({ ok: true, ...result }, 202, request, env);
+      }
+
+      // ──────────────────────────────────────────────────────────────────
+      // Protected Manual Generation Trigger (STRICT ADMIN AUTH)
+      // Creates ONE unique manual daily_short job (auto_publish=false -> pending_review)
+      // and dispatches GitHub Actions in process_queue_only mode so no duplicate job is created.
+      // ──────────────────────────────────────────────────────────────────
+      if (request.method === "POST" && path === "/api/review/generate-now") {
+        const authErr = requireStrictReviewAdmin(request, env);
+        if (authErr) return authErr;
+
+        const body = await request.json().catch(() => ({}));
+        const now = new Date().toISOString();
+        const cfgRows = await sbFetch(
+          env,
+          "cloud_schedule_config?id=eq.daily&select=timezone,privacy_status,categories_json&limit=1"
+        ).catch(() => []);
+        const cfg = cfgRows?.[0] || {};
+        const cats = parseJsonArray(cfg.categories_json);
+        const category =
+          (typeof body.category === "string" && body.category.trim()) ||
+          cats[0] ||
+          "Minecraft Mysteries";
+        const privacy = VALID_PRIVACY.has(body.privacy_status)
+          ? body.privacy_status
+          : (VALID_PRIVACY.has(cfg.privacy_status) ? cfg.privacy_status : "public");
+        const reqKeyRaw = typeof body.request_id === "string" ? body.request_id.trim() : "";
+        const reqKey = reqKeyRaw && VALID_JOB_ID.test(reqKeyRaw) ? reqKeyRaw : makeId("req");
+        const idempotencyKey = `manual:ui:${reqKey}`;
+
+        const istTime = new Date().toLocaleString("en-IN", {
+          timeZone: "Asia/Kolkata",
+          day: "2-digit",
+          month: "short",
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: false,
+        });
+
+        const payload = {
+          id: makeId("job"),
+          idempotency_key: idempotencyKey,
+          job_type: "daily_short",
+          project_id: "",
+          title: `Manual Short (${istTime} IST)`,
+          description: "",
+          tags_json: "[]",
+          category: String(category).slice(0, 80),
+          privacy_status: privacy,
+          auto_publish: false, // MANDATORY REVIEW: never auto-publish!
+          video_storage_key: "",
+          review_video_storage_key: "",
+          timezone: cfg.timezone || env.DEFAULT_TIMEZONE || "Asia/Kolkata",
+          scheduled_for: now,
+          status: "scheduled",
+          updated_at: now,
+        };
+
+        const existingRows = await sbFetch(
+          env,
+          `cloud_scheduled_jobs?idempotency_key=eq.${encodeURIComponent(idempotencyKey)}&limit=1`
+        );
+        let job = existingRows?.[0] || null;
+        let duplicate = Boolean(job);
+        if (!job) {
+          const createdRows = await sbFetch(env, "cloud_scheduled_jobs?on_conflict=idempotency_key", {
+            method: "POST",
+            headers: { Prefer: "resolution=ignore-duplicates,return=representation" },
+            body: JSON.stringify(payload),
+          });
+          job = createdRows?.[0] || payload;
+        }
+
+        let dispatched = false;
+        let dispatchError = "";
+        if (!duplicate) {
+          try {
+            await dispatchGitHubWorker(env, false, true);
+            dispatched = true;
+          } catch (err) {
+            dispatchError = err instanceof Error ? err.message : String(err);
+          }
+        }
+
+        return json(
+          {
+            ok: true,
+            duplicate,
+            job: normalizeReviewJob(job),
+            dispatched,
+            dispatch_error: dispatchError,
+          },
+          duplicate ? 200 : 202,
+          request,
+          env
+        );
       }
 
       // ──────────────────────────────────────────────────────────────────
@@ -760,11 +867,11 @@ export default {
           uploadJob = createdRows?.[0] || uploadPayload;
         }
 
-        // Trigger cloud worker immediately (non-fatal if dispatch temporarily fails; cron will claim it)
+        // Trigger cloud worker immediately in queue-only mode (never creates an extra manual job)
         let dispatched = false;
         let dispatchError = "";
         try {
-          await dispatchGitHubWorker(env, false);
+          await dispatchGitHubWorker(env, false, true);
           dispatched = true;
         } catch (err) {
           dispatchError = err instanceof Error ? err.message : String(err);
@@ -871,7 +978,7 @@ export default {
           });
           replacementJob = createdRows?.[0] || regenPayload;
           try {
-            await dispatchGitHubWorker(env, false);
+            await dispatchGitHubWorker(env, false, true);
             dispatched = true;
           } catch (err) {
             dispatchError = err instanceof Error ? err.message : String(err);

@@ -441,6 +441,94 @@ def enqueue_due_daily_job(grace_hours: int = 6) -> dict[str, Any] | None:
     )
 
 
+def enqueue_manual_generation_job(
+    *,
+    category: str = "",
+    idempotency_key: str = "",
+    timezone_name: str = DEFAULT_TIMEZONE,
+    privacy_status: str = "",
+) -> dict[str, Any]:
+    """Create ONE immediate manual generation job (works even when daily automation is disabled).
+
+    Mandatory review: ALWAYS sets auto_publish=False so the rendered Short stops at pending_review.
+    """
+    cfg = get_cloud_schedule_config() or {}
+    resolved_tz = safe_zoneinfo(timezone_name or cfg.get("timezone"))[0]
+    cats = cfg.get("categories") or ["Minecraft Mysteries"]
+    chosen_cat = (category or "").strip() or (cats[0] if isinstance(cats, list) and cats else "Minecraft Mysteries")
+    chosen_privacy = (privacy_status or cfg.get("privacy_status") or "public").strip().lower()
+    if chosen_privacy not in ("public", "unlisted", "private"):
+        chosen_privacy = "public"
+
+    now_iso = utc_now()
+    idem = (idempotency_key or "").strip() or f"manual:{uuid.uuid4().hex[:12]}"
+    local_label = datetime.now(safe_zoneinfo(resolved_tz)[1]).strftime("%d %b %H:%M")
+    return create_scheduled_job(
+        job_type="daily_short",
+        scheduled_for_iso=now_iso,
+        timezone_name=resolved_tz,
+        title=f"Manual Short ({local_label} IST)",
+        category=chosen_cat,
+        privacy_status=chosen_privacy,
+        auto_publish=False,
+        status="scheduled",
+        idempotency_key=idem,
+    )
+
+
+def claim_job_by_id(job_id: str, worker_id: str, lease_seconds: int = 1800) -> dict[str, Any] | None:
+    """Atomically claim ONE specific generation job so manual runs never touch unrelated jobs."""
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat().replace("+00:00", "Z")
+    lease_iso = (now_dt + timedelta(seconds=max(60, lease_seconds))).isoformat().replace("+00:00", "Z")
+
+    job = get_job(job_id)
+    if not job:
+        return None
+    if job["status"] not in ("scheduled", "retry_pending"):
+        return None
+    if job.get("is_permanent_error") or int(job.get("attempt_count") or 0) >= int(job.get("max_attempts") or 4):
+        return None
+    next_attempt = int(job.get("attempt_count") or 0) + 1
+
+    if supabase_scheduler_available():
+        rows = _sb_rest(
+            "PATCH",
+            JOBS_TABLE,
+            params={
+                "id": f"eq.{job_id}",
+                "status": "in.(scheduled,retry_pending)",
+                "is_permanent_error": "eq.false",
+            },
+            payload={
+                "status": "queued",
+                "locked_by": worker_id,
+                "locked_at": now_iso,
+                "lease_expires_at": lease_iso,
+                "attempt_count": next_attempt,
+                "updated_at": now_iso,
+            },
+            prefer="return=representation",
+        )
+        return _normalize_job_row(rows[0]) if rows else None
+
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            UPDATE cloud_scheduled_jobs
+            SET status = 'queued', locked_by = ?, locked_at = ?, lease_expires_at = ?,
+                attempt_count = attempt_count + 1, updated_at = ?
+            WHERE id = ? AND status IN ('scheduled', 'retry_pending')
+              AND is_permanent_error = 0 AND attempt_count < max_attempts
+            """,
+            (worker_id, now_iso, lease_iso, now_iso, job_id),
+        )
+        if cur.rowcount != 1:
+            return None
+        row = conn.execute("SELECT * FROM cloud_scheduled_jobs WHERE id = ?", (job_id,)).fetchone()
+    return _normalize_job_row(dict(row)) if row else None
+
+
 def list_scheduled_jobs(limit: int = 50) -> dict[str, Any]:
     lim = max(1, min(200, int(limit)))
     if supabase_scheduler_available():

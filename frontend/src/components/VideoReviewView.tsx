@@ -10,6 +10,7 @@ import {
   LogOut,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   ThumbsDown,
   ThumbsUp,
   Upload,
@@ -250,6 +251,7 @@ export const VideoReviewView: React.FC = () => {
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState('');
+  const [generating, setGenerating] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
@@ -344,6 +346,33 @@ export const VideoReviewView: React.FC = () => {
     }
   };
 
+  const handleGenerateNow = async () => {
+    if (
+      !window.confirm(
+        'Generate 1 new Short right now? It will be saved to Supabase Storage and appear in PENDING REVIEW (never auto-uploaded).'
+      )
+    ) {
+      return;
+    }
+    setGenerating(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await api.generateVideoNow();
+      setNotice(
+        res.dispatched
+          ? `Generation started! Job ${res.job?.id || ''} created & GitHub Actions dispatched. The finished video will appear in PENDING REVIEW.`
+          : `Job ${res.job?.id || ''} created in queue${res.dispatch_error ? ` (dispatch note: ${res.dispatch_error})` : ''}.`
+      );
+      setSection('generating');
+      await loadQueue(true);
+    } catch (err: any) {
+      setError(err.message || 'Failed to start manual video generation.');
+    } finally {
+      setGenerating(false);
+    }
+  };
+
   if (!unlocked) {
     return (
       <div className="p-6 max-w-md mx-auto">
@@ -413,7 +442,15 @@ export const VideoReviewView: React.FC = () => {
             Auto-refreshes every 12s.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={handleGenerateNow}
+            disabled={generating}
+            className="px-4 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-xs font-extrabold text-slate-950 flex items-center gap-1.5 cursor-pointer shadow"
+          >
+            {generating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+            {generating ? 'Starting...' : 'Generate Video Now'}
+          </button>
           <button
             onClick={() => loadQueue()}
             disabled={loading}
