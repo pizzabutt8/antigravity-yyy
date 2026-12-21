@@ -13,6 +13,7 @@ import {
   Sparkles,
   ThumbsDown,
   ThumbsUp,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { api, getAdminToken, setAdminToken } from '../api';
@@ -62,9 +63,10 @@ interface ReviewCardProps {
   busyId: string;
   onApprove: (jobId: string, payload: { title: string; description: string; tags: string[]; privacy_status: string }) => void;
   onReject: (jobId: string, reason: string) => void;
+  onDelete: (jobId: string) => void;
 }
 
-const PendingReviewCard: React.FC<ReviewCardProps> = ({ job, defaultPrivacy, busyId, onApprove, onReject }) => {
+const PendingReviewCard: React.FC<ReviewCardProps> = ({ job, defaultPrivacy, busyId, onApprove, onReject, onDelete }) => {
   const [title, setTitle] = useState(job.title || '');
   const [description, setDescription] = useState(job.description || '');
   const [tagsText, setTagsText] = useState((job.tags || []).join(', '));
@@ -236,6 +238,24 @@ const PendingReviewCard: React.FC<ReviewCardProps> = ({ job, defaultPrivacy, bus
             <ThumbsDown className="w-4 h-4" />
             REJECT & REGENERATE
           </button>
+
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              if (
+                window.confirm(
+                  `Permanently reject and DELETE "${title.trim() || job.id}"? It will be removed from storage and NO replacement will be generated.`
+                )
+              ) {
+                onDelete(job.id);
+              }
+            }}
+            className="px-5 py-2.5 rounded-xl bg-red-600/25 hover:bg-red-600/40 border border-red-500/50 disabled:opacity-40 text-red-200 font-extrabold text-xs flex items-center gap-1.5 cursor-pointer"
+          >
+            {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
+            REJECT & DELETE
+          </button>
         </div>
       </div>
     </div>
@@ -341,6 +361,24 @@ export const VideoReviewView: React.FC = () => {
       await loadQueue(true);
     } catch (err: any) {
       setError(err.message || 'Rejection failed.');
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const handleDelete = async (jobId: string) => {
+    setBusyId(jobId);
+    setError('');
+    setNotice('');
+    try {
+      const res = await api.deleteReviewJob(jobId);
+      const removedFiles = res.deleted_storage_keys?.length || 0;
+      setNotice(
+        `Video rejected & deleted (${jobId})${removedFiles ? ` · ${removedFiles} storage file(s) cleaned up` : ''}. No replacement queued.`
+      );
+      await loadQueue(true);
+    } catch (err: any) {
+      setError(err.message || 'Delete failed.');
     } finally {
       setBusyId('');
     }
@@ -527,6 +565,7 @@ export const VideoReviewView: React.FC = () => {
               busyId={busyId}
               onApprove={handleApprove}
               onReject={handleReject}
+              onDelete={handleDelete}
             />
           ))}
         </div>
@@ -593,6 +632,22 @@ export const VideoReviewView: React.FC = () => {
                   </a>
                 )}
               </div>
+
+              {section === 'rejected' && (
+                <button
+                  type="button"
+                  disabled={busyId === job.id}
+                  onClick={() => {
+                    if (window.confirm(`Permanently delete "${job.title || job.id}" and its stored video?`)) {
+                      handleDelete(job.id);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-red-600/25 hover:bg-red-600/40 border border-red-500/40 disabled:opacity-40 text-xs font-bold text-red-200 flex items-center gap-1.5 cursor-pointer"
+                >
+                  {busyId === job.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                  Delete
+                </button>
+              )}
 
               {section === 'approved_uploading' && (
                 <div className="flex items-center gap-2 text-xs text-violet-200">

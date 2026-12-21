@@ -1002,6 +1002,75 @@ export default {
         );
       }
 
+      // Direct reject & permanently delete preview video (no replacement generation)
+      const reviewDeleteMatch = path.match(/^\/api\/review\/([^/]+)(?:\/delete)?$/);
+      if (
+        reviewDeleteMatch &&
+        (request.method === "DELETE" || (request.method === "POST" && path.endsWith("/delete")))
+      ) {
+        const authErr = requireStrictReviewAdmin(request, env);
+        if (authErr) return authErr;
+
+        const jobId = decodeURIComponent(reviewDeleteMatch[1]);
+        if (!VALID_JOB_ID.test(jobId)) return json({ error: "Invalid job ID." }, 400, request, env);
+
+        const rows = await sbFetch(env, `cloud_scheduled_jobs?id=eq.${encodeURIComponent(jobId)}&limit=1`);
+        const job = rows?.[0];
+        if (!job) return json({ error: "Review job not found." }, 404, request, env);
+
+        if (job.status === "completed" || job.youtube_video_id) {
+          return json(
+            { error: "Cannot delete a video that has already been published to YouTube." },
+            409,
+            request,
+            env
+          );
+        }
+        if (job.status === "uploading") {
+          return json(
+            { error: "Cannot delete a job while it is actively uploading to YouTube." },
+            409,
+            request,
+            env
+          );
+        }
+
+        // Remove rendered MP4 + thumbnail from private Supabase Storage bucket (renders/* only)
+        const keysToDelete = Array.from(
+          new Set(
+            [job.review_video_storage_key, job.video_storage_key, job.thumbnail_storage_key]
+              .map((k) => String(k || "").trim().replace(/^\/+/, ""))
+              .filter((k) => k && k.startsWith("renders/") && !k.includes(".."))
+          )
+        );
+        if (keysToDelete.length > 0) {
+          try {
+            await sbStorageDelete(env, keysToDelete);
+          } catch (_err) {
+            // Proceed to remove DB row even if storage object was already gone
+          }
+        }
+
+        // Clean up run history (best-effort) and delete the job row
+        try {
+          await sbFetch(env, `cloud_job_runs?job_id=eq.${encodeURIComponent(jobId)}`, { method: "DELETE" });
+        } catch (_err) {
+          // ignore
+        }
+        await sbFetch(env, `cloud_scheduled_jobs?id=eq.${encodeURIComponent(jobId)}`, { method: "DELETE" });
+
+        return json(
+          {
+            ok: true,
+            deleted_job_id: jobId,
+            deleted_storage_keys: keysToDelete,
+          },
+          200,
+          request,
+          env
+        );
+      }
+
       const reviewDetailMatch = path.match(/^\/api\/review\/([^/]+)$/);
       if (request.method === "GET" && reviewDetailMatch) {
         const authErr = requireStrictReviewAdmin(request, env);

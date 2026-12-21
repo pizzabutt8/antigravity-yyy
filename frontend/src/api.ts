@@ -409,6 +409,11 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ reason }),
     }),
+  deleteReviewJob: (id: string) =>
+    req<{ ok: boolean; deleted_job_id: string; deleted_storage_keys?: string[] }>(
+      `/api/review/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
   generateVideoNow: (category = '', requestId = '') =>
     req<{ ok: boolean; duplicate?: boolean; job: any; dispatched: boolean; dispatch_error?: string }>(
       '/api/review/generate-now',
