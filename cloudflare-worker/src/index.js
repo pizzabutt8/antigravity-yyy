@@ -1087,6 +1087,109 @@ export default {
       }
 
       // ──────────────────────────────────────────────────────────────────
+      // Protected Dashboard Gemini API Key Management (service_role only)
+      // ──────────────────────────────────────────────────────────────────
+      if (request.method === "GET" && path === "/api/ai/gemini-key/status") {
+        const authErr = requireStrictReviewAdmin(request, env);
+        if (authErr) return authErr;
+
+        let tableReady = true;
+        let row = null;
+        try {
+          const rows = await sbFetch(env, "cloud_ai_keys?id=eq.gemini&select=id,key_hint,updated_at&limit=1");
+          row = rows?.[0] || null;
+        } catch (_err) {
+          tableReady = false;
+        }
+        return json(
+          {
+            ok: true,
+            table_ready: tableReady,
+            override_active: Boolean(row && row.key_hint),
+            source: row && row.key_hint ? "dashboard_override" : "github_secret",
+            key_hint: row?.key_hint || "",
+            updated_at: row?.updated_at || null,
+          },
+          200,
+          request,
+          env
+        );
+      }
+
+      if (request.method === "POST" && path === "/api/ai/gemini-key") {
+        const authErr = requireStrictReviewAdmin(request, env);
+        if (authErr) return authErr;
+
+        const body = await request.json().catch(() => ({}));
+        const apiKey = String(body.api_key || "").trim();
+        const testFirst = body.test_first !== false;
+        if (apiKey.length < 20 || /\s/.test(apiKey)) {
+          return json({ error: "Please enter a valid Gemini API key (no spaces, at least 20 characters)." }, 400, request, env);
+        }
+
+        let modelCount = 0;
+        if (testFirst) {
+          try {
+            const tr = await fetch(
+              `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+              { method: "GET" }
+            );
+            if (!tr.ok) {
+              return json(
+                { error: `Google Gemini rejected this key (HTTP ${tr.status}). Key was NOT saved.` },
+                400,
+                request,
+                env
+              );
+            }
+            const tdata = await tr.json().catch(() => ({}));
+            modelCount = Array.isArray(tdata?.models) ? tdata.models.length : 0;
+          } catch (err) {
+            return json(
+              { error: `Could not reach Google Gemini to verify key: ${err instanceof Error ? err.message : String(err)}` },
+              502,
+              request,
+              env
+            );
+          }
+        }
+
+        const keyHint = `••••${apiKey.slice(-4)}`;
+        const now = new Date().toISOString();
+        await sbFetch(env, "cloud_ai_keys?on_conflict=id", {
+          method: "POST",
+          headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+          body: JSON.stringify({
+            id: "gemini",
+            api_key: apiKey,
+            key_hint: keyHint,
+            updated_at: now,
+          }),
+        });
+
+        return json(
+          {
+            ok: true,
+            source: "dashboard_override",
+            key_hint: keyHint,
+            models_visible: modelCount,
+            updated_at: now,
+          },
+          200,
+          request,
+          env
+        );
+      }
+
+      if (request.method === "DELETE" && path === "/api/ai/gemini-key") {
+        const authErr = requireStrictReviewAdmin(request, env);
+        if (authErr) return authErr;
+
+        await sbFetch(env, "cloud_ai_keys?id=eq.gemini", { method: "DELETE" });
+        return json({ ok: true, source: "github_secret", key_hint: "" }, 200, request, env);
+      }
+
+      // ──────────────────────────────────────────────────────────────────
       // Persistent Image Pack Library (reuses Supabase bucket `studio-state`)
       // ──────────────────────────────────────────────────────────────────
       if (request.method === "GET" && path === "/api/cloud-image-packs") {

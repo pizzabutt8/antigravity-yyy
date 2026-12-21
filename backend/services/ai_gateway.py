@@ -67,12 +67,46 @@ _MODEL_CACHE_SECONDS = 300
 _PROVIDER_COOLDOWN_UNTIL: dict[str, float] = {}
 _CONNECTOR_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _CONNECTOR_CACHE_SECONDS = 15
+_DASHBOARD_GEMINI_KEY_CACHE: tuple[float, str] | None = None
+_DASHBOARD_GEMINI_KEY_TTL = 60
+
+
+def get_dashboard_gemini_key() -> str:
+    """Fetch optional admin-rotated Gemini API key from Supabase (`public.cloud_ai_keys`, service_role only)."""
+    global _DASHBOARD_GEMINI_KEY_CACHE
+    now = time.monotonic()
+    if _DASHBOARD_GEMINI_KEY_CACHE is not None and now - _DASHBOARD_GEMINI_KEY_CACHE[0] < _DASHBOARD_GEMINI_KEY_TTL:
+        return _DASHBOARD_GEMINI_KEY_CACHE[1]
+    sb_url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+    sb_key = os.getenv("SUPABASE_SECRET_KEY", "").strip()
+    if not sb_url or not sb_key:
+        _DASHBOARD_GEMINI_KEY_CACHE = (now, "")
+        return ""
+    try:
+        r = httpx.get(
+            f"{sb_url}/rest/v1/cloud_ai_keys?id=eq.gemini&select=api_key&limit=1",
+            headers={"apikey": sb_key, "Authorization": f"Bearer {sb_key}"},
+            timeout=10.0,
+        )
+        if r.status_code == 200:
+            rows = r.json()
+            if isinstance(rows, list) and rows:
+                val = str(rows[0].get("api_key") or "").strip()
+                _DASHBOARD_GEMINI_KEY_CACHE = (now, val)
+                return val
+    except Exception:
+        pass
+    _DASHBOARD_GEMINI_KEY_CACHE = (now, "")
+    return ""
 
 
 def invalidate_provider_cache(provider_id: str) -> None:
+    global _DASHBOARD_GEMINI_KEY_CACHE
     _CONNECTOR_CACHE.pop(provider_id, None)
     _MODEL_CACHE.pop(provider_id, None)
     _PROVIDER_COOLDOWN_UNTIL.pop(provider_id, None)
+    if provider_id == "gemini":
+        _DASHBOARD_GEMINI_KEY_CACHE = None
 
 
 class ProviderRequestError(RuntimeError):
@@ -197,8 +231,17 @@ def _provider_config(
     secrets = (connector or {}).get("_secrets", {})
     env_key = os.getenv(definition["key_env"], "").strip()
     stored_key = str(secrets.get("api_key", "")).strip()
-    key = stored_key or env_key
-    key_source = "encrypted_storage" if stored_key else "environment" if env_key else ""
+    dashboard_key = get_dashboard_gemini_key() if provider_id == "gemini" else ""
+    key = dashboard_key or stored_key or env_key
+    key_source = (
+        "dashboard_override"
+        if dashboard_key
+        else "encrypted_storage"
+        if stored_key
+        else "environment"
+        if env_key
+        else ""
+    )
     if provider_id not in PROVIDERS:
         config = {
             **config,
@@ -210,13 +253,13 @@ def _provider_config(
             "vision_model": config.get("vision_model", ""),
         }
     elif provider_id == "gemini" and key:
-        # When GEMINI_API_KEY is supplied via environment/Actions secret, auto-enable
+        # When GEMINI_API_KEY is supplied via dashboard override or Actions secret, auto-enable
         # direct Gemini API so cloud workers don't stay stuck on a disabled legacy DB seed.
-        auto_enable = True if key_source == "environment" else config.get("enabled", True)
+        auto_enable = True if key_source in ("environment", "dashboard_override") else config.get("enabled", True)
         config = {
             **config,
             "enabled": auto_enable,
-            "priority": 1 if key_source == "environment" else config.get("priority", 1),
+            "priority": 1 if key_source in ("environment", "dashboard_override") else config.get("priority", 1),
             "model": str(config.get("model", "")).strip() or DEFAULT_GEMINI_MODEL,
             "vision_model": str(config.get("vision_model", "")).strip() or DEFAULT_GEMINI_MODEL,
         }
@@ -731,48 +774,59 @@ async def _generate(
             for fb in GEMINI_FALLBACK_MODELS:
                 if fb not in models_to_try:
                     models_to_try.append(fb)
-        for idx_m, model_id in enumerate(models_to_try):
-            cur_candidate = {**candidate, "model": model_id} if model_id != candidate["model"] else candidate
-            try:
-                return await _call_provider(
-                    cur_candidate,
-                    cur_prompt,
-                    system_prompt=cur_sys,
-                    temperature=temperature,
-                    timeout_sec=timeout_sec,
-                    images=images,
-                )
-            except ProviderRequestError as exc:
-                failures.append(f"{candidate['name']} ({model_id}): {exc}")
-                if exc.status_code == 413 or "tokens per minute" in str(exc).lower() or "request too large" in str(exc).lower():
-                    comp_p, comp_s = _compact_for_tpm(cur_prompt, cur_sys)
-                    if comp_p != cur_prompt or comp_s != cur_sys:
-                        cur_prompt, cur_sys = comp_p, comp_s
-                        try:
-                            return await _call_provider(
-                                cur_candidate,
-                                cur_prompt,
-                                system_prompt=cur_sys,
-                                temperature=temperature,
-                                timeout_sec=timeout_sec,
-                                images=images,
-                            )
-                        except ProviderRequestError as exc2:
-                            failures.append(f"{candidate['name']} ({model_id} compacted): {exc2}")
-                # Allow Gemini model fallback on 404 (deprecated) or transient 429/500/502/503/504
-                can_try_next_model = (
-                    candidate["id"] == "gemini"
-                    and idx_m + 1 < len(models_to_try)
-                    and (exc.retryable or exc.status_code == 404)
-                )
-                if can_try_next_model:
-                    if exc.status_code != 404:
-                        import asyncio as _asyncio
-                        await _asyncio.sleep(1.5)
-                    continue
-                if not exc.retryable:
-                    raise
-                break
+        # Allow a second quick pass over Gemini models when ALL hit temporary HTTP 503/429 spikes
+        rounds = 2 if candidate["id"] == "gemini" else 1
+        for round_idx in range(rounds):
+            saw_transient = False
+            for idx_m, model_id in enumerate(models_to_try):
+                cur_candidate = {**candidate, "model": model_id} if model_id != candidate["model"] else candidate
+                try:
+                    return await _call_provider(
+                        cur_candidate,
+                        cur_prompt,
+                        system_prompt=cur_sys,
+                        temperature=temperature,
+                        timeout_sec=timeout_sec,
+                        images=images,
+                    )
+                except ProviderRequestError as exc:
+                    failures.append(f"{candidate['name']} ({model_id}): {exc}")
+                    if exc.status_code in (429, 500, 502, 503, 504):
+                        saw_transient = True
+                    if exc.status_code == 413 or "tokens per minute" in str(exc).lower() or "request too large" in str(exc).lower():
+                        comp_p, comp_s = _compact_for_tpm(cur_prompt, cur_sys)
+                        if comp_p != cur_prompt or comp_s != cur_sys:
+                            cur_prompt, cur_sys = comp_p, comp_s
+                            try:
+                                return await _call_provider(
+                                    cur_candidate,
+                                    cur_prompt,
+                                    system_prompt=cur_sys,
+                                    temperature=temperature,
+                                    timeout_sec=timeout_sec,
+                                    images=images,
+                                )
+                            except ProviderRequestError as exc2:
+                                failures.append(f"{candidate['name']} ({model_id} compacted): {exc2}")
+                    # Allow Gemini model fallback on 404 (deprecated) or transient 429/500/502/503/504
+                    can_try_next_model = (
+                        candidate["id"] == "gemini"
+                        and idx_m + 1 < len(models_to_try)
+                        and (exc.retryable or exc.status_code == 404)
+                    )
+                    if can_try_next_model:
+                        if exc.status_code != 404:
+                            import asyncio as _asyncio
+                            await _asyncio.sleep(1.5 if round_idx == 0 else 3.0)
+                        continue
+                    if not exc.retryable:
+                        raise
+                    break
+            if round_idx + 1 < rounds and saw_transient:
+                import asyncio as _asyncio
+                await _asyncio.sleep(4.0)
+                continue
+            break
     raise RuntimeError("All configured AI providers are unavailable. " + " | ".join(failures))
 
 

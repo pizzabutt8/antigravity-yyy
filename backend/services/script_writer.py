@@ -20,6 +20,7 @@ from backend.services.channel_analyzer import get_channels_overview
 from backend.services.hr_director import get_expert_prompt_brief
 from backend.services.llm_router import generate_json
 from backend.services.minecraft_taxonomy import extract_minecraft_subjects
+from backend.services.youtuber_filter import NO_YOUTUBER_PROMPT_RULE, contains_youtuber_name
 
 EMOTION_LIST_STR = ", ".join(f"{name} ({emoji})" for name, emoji, _ in EMOTION_PALETTE)
 EMOTION_TO_EMOJI = {name: emoji for name, emoji, _ in EMOTION_PALETTE}
@@ -134,8 +135,8 @@ async def write_hindi_script(
         )
 
     expert_brief = get_expert_prompt_brief("Echo")
-    prompt = f"""You are Echo, a master viral Indian Minecraft YouTube Shorts storyteller replicating @catkincraft's pacing & retention in SUPER FLUENT, HOOKABLE HINGLISH.
-
+    prompt = f"""You are Echo, a master viral Indian Minecraft YouTube Shorts storyteller writing SUPER FLUENT, HOOKABLE HINGLISH.
+{NO_YOUTUBER_PROMPT_RULE}
 {expert_brief}{lore_mode_note}
 
 Topic Title: {topic_title}
@@ -318,6 +319,12 @@ async def evaluate_script(script_obj: dict[str, Any]) -> dict[str, Any]:
         update_agent_state("Max", status_text="Rejected script", badge_text="Rejected", progress=100)
         log_activity("Max", f'Rejected "{title}": {reason}', level="warn")
         return {"approved": False, "score": 4.2, "reason": reason}
+    banned_yt = contains_youtuber_name(f"{title} {script_obj.get('description_hindi', '')} {full_text}")
+    if banned_yt:
+        reason = f"Forbidden YouTuber/creator name detected ('{banned_yt}'). Pick a pure Minecraft topic with NO YouTuber names."
+        update_agent_state("Max", status_text="Rejected script", badge_text="Rejected", progress=100)
+        log_activity("Max", f'Rejected "{title}": {reason}', level="warn")
+        return {"approved": False, "score": 2.0, "reason": reason}
 
     max_expert = get_expert_prompt_brief("Max")
     kairo = get_kairo_directives()

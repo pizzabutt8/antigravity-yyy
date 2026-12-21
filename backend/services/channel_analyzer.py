@@ -24,6 +24,11 @@ from backend.db import (
 from backend.services.connectors import get_connector_with_secrets
 from backend.services.hr_director import get_expert_prompt_brief
 from backend.services.llm_router import generate_json
+from backend.services.youtuber_filter import (
+    NO_YOUTUBER_PROMPT_RULE,
+    filter_topics_no_youtubers,
+    sanitize_reference_titles,
+)
 
 
 def _normalize_yt_url(url_or_handle: str) -> str:
@@ -413,8 +418,12 @@ async def research_next_topics(
     with get_conn() as conn:
         past_titles = [r["title"] for r in conn.execute("SELECT title FROM projects ORDER BY created_at DESC LIMIT 40").fetchall()]
 
-    ex_top = [v["title"] for v in (example.get("analytics_summary") or {}).get("top_videos", [])[:12]]
-    my_top = [f"{v['title']} ({v.get('views', 0)} views)" for v in (mine.get("analytics_summary") or {}).get("top_videos", [])[:8]]
+    ex_top = sanitize_reference_titles([v["title"] for v in (example.get("analytics_summary") or {}).get("top_videos", [])[:12]])
+    my_top = [
+        f"{v['title']} ({v.get('views', 0)} views)"
+        for v in (mine.get("analytics_summary") or {}).get("top_videos", [])[:8]
+        if sanitize_reference_titles([v["title"]])
+    ]
     my_weak = [f"{v['title']} ({v.get('views', 0)} views)" for v in (mine.get("analytics_summary") or {}).get("weak_videos", [])[:4]]
     blueprint = example.get("style_blueprint") or {}
     kairo = get_kairo_directives()
@@ -454,26 +463,49 @@ async def research_next_topics(
 
     nova_expert = get_expert_prompt_brief("Nova")
     prompt = f"""You are Nova, expert viral Minecraft YouTube Shorts strategist & topic researcher.
-We are creating viral HINDI/HINGLISH YouTube Shorts inspired by Catkin Craft (@catkincraft), adapted specifically to outperform on the user's channel.
+We are creating viral HINDI/HINGLISH YouTube Shorts inspired by high-retention Minecraft mystery storytelling, adapted specifically to outperform on the user's channel.
+{NO_YOUTUBER_PROMPT_RULE}
 {nova_expert}{lore_guidance}
 {immediate_retry_note}{lessons_note}{kairo_note}
 Selected Category: {category}
-Reference Channel (@catkincraft) Blueprint: {json.dumps(blueprint, ensure_ascii=False)}
-Reference Channel Top Winners: {json.dumps(ex_top, ensure_ascii=False)}
-User's Channel Top Performers: {json.dumps(my_top, ensure_ascii=False) if my_top else "No user channel scanned yet — use Catkin Craft viral style"}
+Reference Style Blueprint: {json.dumps(blueprint, ensure_ascii=False)}
+Reference Top Winners (pure Minecraft style only): {json.dumps(ex_top, ensure_ascii=False)}
+User's Channel Top Performers: {json.dumps(my_top, ensure_ascii=False) if my_top else "No user channel scanned yet — use viral pure-Minecraft mystery style"}
 User's Underperformers (avoid these weak patterns): {json.dumps(my_weak, ensure_ascii=False)}
 Already Produced Topics (DO NOT REPEAT): {json.dumps(past_titles, ensure_ascii=False)}
 
-Generate {count} ultra-clickable, high-stakes, visually rich video topics in Hindi/Hinglish style (specific Minecraft mobs/secrets/experiments that pair naturally with distinct Minecraft images + relatable memes).
+Generate {count} ultra-clickable, high-stakes, visually rich PURE MINECRAFT video topics in Hindi/Hinglish style (specific Minecraft mobs/secrets/experiments/lore — ZERO YouTuber or creator names).
 Return JSON object with key "topics": list of objects each containing:
-- title_hindi: punchy Hindi/Hinglish Short title with 1 emoji at end (max 60 chars)
-- topic_core: 1-sentence core story/mystery/experiment premise
-- hook_angle: the shocking 3-second opening hook in Hinglish
+- title_hindi: punchy Hindi/Hinglish Short title with 1 emoji at end (max 60 chars, NO YouTuber names)
+- topic_core: 1-sentence core story/mystery/experiment premise (NO YouTuber names)
+- hook_angle: the shocking 3-second opening hook in Hinglish (NO YouTuber names)
 - predicted_score: number 1-10
-- why_viral: short explanation referencing channel data / @catkincraft formula"""
+- why_viral: short explanation referencing channel data / retention formula"""
 
-    result = await generate_json(prompt, system_prompt="Return only valid JSON.", temperature=0.85)
-    topics = result.get("topics", [])
+    clean_topics: list[dict[str, Any]] = []
+    all_rejected: list[str] = []
+    for retry in range(2):
+        cur_prompt = prompt if retry == 0 else (
+            prompt
+            + "\n\nCRITICAL RETRY: Your previous topic ideas were REJECTED because they named real-world YouTubers: "
+            + " | ".join(all_rejected[:6])
+            + ". Generate completely original PURE MINECRAFT topics with ZERO YouTuber or creator names!"
+        )
+        result = await generate_json(cur_prompt, system_prompt="Return only valid JSON. Never include any YouTuber or creator name.", temperature=0.85)
+        raw_topics = result.get("topics", [])
+        clean_topics, rejected_now = filter_topics_no_youtubers(raw_topics)
+        if rejected_now:
+            all_rejected.extend(rejected_now)
+            print(f"[Nova] Filtered {len(rejected_now)} topic(s) containing banned YouTuber names: {rejected_now}", flush=True)
+            log_activity("Nova", f"Blocked {len(rejected_now)} topic(s) containing YouTuber names", level="warn")
+        if clean_topics:
+            break
+
+    if not clean_topics:
+        raise RuntimeError(
+            "Nova could not produce a YouTuber-name-free topic after filtering (" + "; ".join(all_rejected[:4]) + ")."
+        )
+    topics = clean_topics
     update_agent_state("Nova", status_text=f"Found {len(topics)} viral topics", progress=100)
     if topics:
         top_pitch = topics[0]

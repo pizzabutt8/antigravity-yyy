@@ -432,6 +432,33 @@ export const api = {
     return `${BASE}/api/review/${encodeURIComponent(id)}/video${qs}`;
   },
 
+  // Protected Dashboard Gemini API Key Management
+  getGeminiKeyStatus: () =>
+    req<{
+      ok: boolean;
+      table_ready: boolean;
+      override_active: boolean;
+      source: string;
+      key_hint: string;
+      updated_at: string | null;
+    }>('/api/ai/gemini-key/status'),
+  saveGeminiKey: (api_key: string, test_first = true) =>
+    req<{
+      ok: boolean;
+      source: string;
+      key_hint: string;
+      models_visible: number;
+      updated_at: string;
+    }>('/api/ai/gemini-key', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ api_key, test_first }),
+    }),
+  resetGeminiKey: () =>
+    req<{ ok: boolean; source: string; key_hint: string }>('/api/ai/gemini-key', {
+      method: 'DELETE',
+    }),
+
   // Expert HR & Persistent Skill Memories (Mira)
   getHrOverview: () => req<{ agents: any[] }>('/api/hr/overview'),
   runHrInspection: () => req<any>('/api/hr/inspect', { method: 'POST' }),

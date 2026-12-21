@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CalendarClock, Film, Images, RefreshCw, ShieldCheck } from 'lucide-react';
+import { CalendarClock, Film, Images, KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
 import { api, getAdminToken, setAdminToken } from './api';
 import { CloudImagePackLibrary } from './components/CloudImagePackLibrary';
+import { GeminiKeySettings } from './components/GeminiKeySettings';
 import { VideoReviewView } from './components/VideoReviewView';
 
-type CloudTab = 'review' | 'schedule' | 'images';
+type CloudTab = 'review' | 'schedule' | 'images' | 'ai';
 
 type Schedule = {
   enabled: boolean;
@@ -188,6 +189,7 @@ export const CloudDashboard: React.FC = () => {
                 { id: 'review', label: 'VIDEO REVIEW', icon: <Film className="h-3.5 w-3.5" /> },
                 { id: 'schedule', label: 'Schedule & Jobs', icon: <CalendarClock className="h-3.5 w-3.5" /> },
                 { id: 'images', label: 'Image Pack Library', icon: <Images className="h-3.5 w-3.5" /> },
+                { id: 'ai', label: 'AI / Gemini Key', icon: <KeyRound className="h-3.5 w-3.5" /> },
               ] as const
             ).map((t) => (
               <button
@@ -234,6 +236,8 @@ export const CloudDashboard: React.FC = () => {
         {tab === 'review' && <VideoReviewView />}
 
         {tab === 'images' && <CloudImagePackLibrary />}
+
+        {tab === 'ai' && <GeminiKeySettings />}
 
         {tab === 'schedule' && (
           <>
