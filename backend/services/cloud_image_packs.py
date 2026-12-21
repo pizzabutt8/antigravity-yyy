@@ -124,7 +124,8 @@ def sync_cloud_image_packs_to_sqlite() -> dict[str, Any]:
                     id, pack_id, file_path, file_name, file_hash, file_size,
                     width, height, thumb_path, caption, emotions_json, keywords_json,
                     energy, asset_role, mc_category, is_transparent, analyzed, analysis_source, created_at
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'cloud_heuristic', ?)
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'cloud_heuristic', ?)
                 """,
                 (
                     asset_id,
