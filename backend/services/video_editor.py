@@ -71,14 +71,12 @@ def register_gameplay_video(video_path: Path, title: str = "", source_type: str 
         pass
     now = utc_now()
     with get_conn() as conn:
-        inactive_count = conn.execute(
-            "SELECT COUNT(*) FROM gameplay_assets WHERE is_active=0"
-        ).fetchone()[0]
+        # All uploaded gameplay videos remain active so the persistent rotation cycle uses every clip!
         conn.execute(
             """
             INSERT OR REPLACE INTO gameplay_assets
             (id, title, file_path, source_type, file_size_bytes, duration_sec, width, height, fps, thumb_path, is_active, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
             """,
             (
                 gid,
@@ -91,7 +89,6 @@ def register_gameplay_video(video_path: Path, title: str = "", source_type: str 
                 info["height"],
                 info["fps"],
                 str(thumb) if thumb.exists() else "",
-                0 if inactive_count else 1,
                 now,
             ),
         )
@@ -170,18 +167,16 @@ def _ensure_demo_parkour_fallback() -> Path:
     return demo_path
 
 
-def _pick_gameplay_asset() -> dict[str, Any] | None:
-    with get_conn() as conn:
-        rows = [
-            dict(r)
-            for r in conn.execute("SELECT * FROM gameplay_assets WHERE is_active = 1").fetchall()
-            if r["source_type"] != "google_drive" and r["file_path"]
-        ]
-    if not rows:
-        return None
-    # Prefer already-downloaded gameplay files, otherwise fall back to any restored DB entry (fetched on-demand)
-    local_ready = [r for r in rows if Path(r["file_path"]).exists()]
-    return random.choice(local_ready or rows)
+def _pick_gameplay_asset(
+    *,
+    include_google_drive: bool = False,
+    exclude_ids: set[str] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    from backend.services.gameplay_rotation import select_next_gameplay_asset
+    return select_next_gameplay_asset(
+        include_google_drive=include_google_drive,
+        exclude_ids=exclude_ids,
+    )
 
 
 async def compose_parkour_short(
@@ -200,48 +195,108 @@ async def compose_parkour_short(
     out_w, out_h = (540, 960) if low_mem else (1080, 1920)
     target_fps = 24 if low_mem else 30
 
-    gp = _pick_gameplay_asset()
+    from backend.services.gameplay_rotation import verify_video_file
+    from backend.services.media_verifier import download_verified_image_from_supabase
+
     gp_path: Path | None = None
+    gp_dur = 0.0
+    gameplay_id = ""
+    gameplay_title = ""
+    rotation_meta: dict[str, Any] = {}
     cleanup_temp_gp = False
-    if gp:
-        cand = Path(gp["file_path"])
-        if not cand.exists():
-            from backend.services.supabase_backup import ensure_local_file_from_supabase
-            await asyncio.to_thread(ensure_local_file_from_supabase, cand)
-        if cand.exists():
-            gp_path = cand
-            gp_dur = float(gp.get("duration_sec") or 0.0)
-            gameplay_id = gp["id"]
-    if gp_path is None and os.getenv("GITHUB_ACTIONS") == "true":
-        # On high-memory GitHub Actions runners (16 GB RAM, 14 GB SSD), optionally pull 1 clip from Drive
-        try:
-            with get_conn() as conn:
-                d_row = conn.execute(
-                    "SELECT * FROM gameplay_assets WHERE source_type = 'google_drive' AND is_active = 1 LIMIT 1"
-                ).fetchone()
-            if d_row:
+    tried_ids: set[str] = set()
+    include_drive = os.getenv("GITHUB_ACTIONS") == "true"
+
+    # Rotate through ALL available gameplay clips, skipping missing/corrupted videos cleanly
+    for _ in range(10):
+        gp, meta = _pick_gameplay_asset(include_google_drive=include_drive, exclude_ids=tried_ids)
+        if not gp:
+            break
+        tried_ids.add(gp["id"])
+        rotation_meta = meta
+        cand: Path | None = None
+        if gp.get("source_type") == "google_drive":
+            try:
                 from backend.services.google_drive import download_gameplay_video
-                gp_asset = dict(d_row)
-                dl_path = await asyncio.to_thread(download_gameplay_video, gp_asset)
-                if dl_path and dl_path.exists():
-                    gp_path = dl_path
-                    gp_dur = float(gp_asset.get("duration_sec") or 0.0)
-                    gameplay_id = gp_asset["id"]
-                    cleanup_temp_gp = True
-        except Exception as exc:
-            log_activity(worker_name, f"Drive clip unavailable on cloud worker: {exc}", level="warn")
+                cand = await asyncio.to_thread(download_gameplay_video, gp)
+                cleanup_temp_gp = True
+            except Exception as exc:
+                print(f"[Mika] Skipping Google Drive gameplay {gp['id']}: {exc}", flush=True)
+                continue
+        else:
+            cand = Path(gp["file_path"])
+            if not cand.exists():
+                from backend.services.supabase_backup import ensure_local_file_from_supabase
+                await asyncio.to_thread(ensure_local_file_from_supabase, cand)
+
+        if cand is not None:
+            ok_v, probed_dur, v_err = await asyncio.to_thread(verify_video_file, cand)
+            if ok_v:
+                gp_path = cand
+                gp_dur = probed_dur or float(gp.get("duration_sec") or 0.0)
+                gameplay_id = gp["id"]
+                gameplay_title = str(gp.get("title") or cand.name)
+                break
+            print(f"[Mika] Skipping invalid/corrupt gameplay {gp['id']} ({v_err})", flush=True)
+            log_activity(worker_name, f"Skipped invalid gameplay '{gp.get('title') or gp['id']}' ({v_err})", level="warn")
+
     if gp_path is None:
         gp_path = await asyncio.to_thread(_ensure_demo_parkour_fallback)
         gp_dur = 6.0
         gameplay_id = "starter_demo"
-        log_activity(worker_name, "No parkour gameplay uploaded yet — using temporary starter loop", level="warn")
+        gameplay_title = gp_path.name
+        log_activity(worker_name, "No valid parkour gameplay available — using temporary starter loop", level="warn")
 
-    # Ensure any matched beat image that hasn't finished background restore yet is streamed locally first
-    missing_imgs = {str(b.get("image_path") or "") for b in matched_beats if b.get("image_path") and not Path(str(b.get("image_path"))).exists()}
-    if missing_imgs:
-        from backend.services.supabase_backup import ensure_local_file_from_supabase
-        for mp in missing_imgs:
-            await asyncio.to_thread(ensure_local_file_from_supabase, Path(mp))
+    # Verify & download EVERY selected image (both main card + main character cutout) before rendering
+    all_img_paths: set[str] = set()
+    for b in matched_beats:
+        if b.get("image_path"):
+            all_img_paths.add(str(b["image_path"]))
+        if b.get("character_image_path"):
+            all_img_paths.add(str(b["character_image_path"]))
+
+    loaded_ok = 0
+    failed_imgs: list[str] = []
+    for mp in sorted(all_img_paths):
+        res = await asyncio.to_thread(download_verified_image_from_supabase, Path(mp))
+        if res.get("ok"):
+            loaded_ok += 1
+        else:
+            failed_imgs.append(f"{Path(mp).name} ({res.get('error')})")
+    print(f"[Mika] Image verification: {loaded_ok}/{len(all_img_paths)} valid images ready for render.", flush=True)
+    if failed_imgs:
+        print(f"[Mika] Failed image downloads: {failed_imgs}", flush=True)
+        # Clear broken paths so caption_renderer never crashes or draws corrupted assets
+        bad_names = {x.split(" (", 1)[0] for x in failed_imgs}
+        for b in matched_beats:
+            if b.get("image_path") and Path(str(b["image_path"])).name in bad_names:
+                b["image_path"] = ""
+            if b.get("character_image_path") and Path(str(b["character_image_path"])).name in bad_names:
+                b["character_image_path"] = ""
+
+    # Persist validated visual_plan.json alongside render artifacts
+    visual_plan_path = work_dir / "visual_plan.json"
+    visual_plan = {
+        "project_id": project_id,
+        "background_video": {"id": gameplay_id, "title": gameplay_title, "path": str(gp_path), "rotation": rotation_meta},
+        "images_verified": loaded_ok,
+        "images_failed": failed_imgs,
+        "scenes": [
+            {
+                "beat_index": idx,
+                "narration": str(b.get("spoken_text_roman") or b.get("spoken_text") or b.get("caption_text") or ""),
+                "start_sec": float(b.get("start_sec") or 0.0),
+                "end_sec": float(b.get("end_sec") or 0.0),
+                "selected_category": b.get("selected_category") or b.get("asset_role"),
+                "script_or_meme_image": Path(str(b["image_path"])).name if b.get("image_path") else None,
+                "main_character_image": Path(str(b["character_image_path"])).name if b.get("character_image_path") else None,
+                "relevance_score": b.get("relevance_score", 0.0),
+                "reason": b.get("selection_reason", ""),
+            }
+            for idx, b in enumerate(matched_beats)
+        ],
+    }
+    visual_plan_path.write_text(json.dumps(visual_plan, ensure_ascii=False, indent=2), encoding="utf-8")
 
     if on_progress:
         await on_progress(15, "Rendering Hindi captions, emojis & image cards...")

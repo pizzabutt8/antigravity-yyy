@@ -86,20 +86,28 @@ def _qimage_has_transparent_bg(qimg: QImage) -> bool:
     return trans_corners >= 3
 
 
-def _load_scaled_asset(img_path: str, hint_transparent: bool) -> tuple[QImage | None, bool]:
-    cached = _IMAGE_CACHE.get(img_path)
-    if cached is not None:
-        scaled, was_trans = cached
-        return scaled, (hint_transparent or was_trans)
+def _load_scaled_asset(
+    img_path: str,
+    hint_transparent: bool,
+    max_w: int | None = None,
+    max_h: int | None = None,
+) -> tuple[QImage | None, bool]:
     if not img_path or not Path(img_path).exists():
         return None, False
+    is_trans_hint = bool(hint_transparent)
+    key = f"{img_path}|{max_w or 0}x{max_h or 0}"
+    cached = _IMAGE_CACHE.get(key)
+    if cached is not None:
+        scaled, was_trans = cached
+        return scaled, (is_trans_hint or was_trans)
     raw = QImage(img_path)
     if raw.isNull():
         return None, False
-    is_trans = hint_transparent or _qimage_has_transparent_bg(raw)
-    max_w, max_h = (880, 940) if is_trans else (860, 820)
-    scaled = raw.scaled(max_w, max_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-    _IMAGE_CACHE[img_path] = (scaled, is_trans)
+    is_trans = is_trans_hint or _qimage_has_transparent_bg(raw)
+    mw = max_w or (880 if is_trans else 860)
+    mh = max_h or (940 if is_trans else 820)
+    scaled = raw.scaled(mw, mh, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    _IMAGE_CACHE[key] = (scaled, is_trans)
     return scaled, is_trans
 
 
@@ -127,9 +135,11 @@ def _render_single_beat(beat: dict, out_path: Path, out_w: int = 1080, out_h: in
         emoji_rect = QRectF(70, 420, width - 140, 115)
         p.drawText(emoji_rect, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, emoji)
 
-    # 3. Centered Visual Asset: Floating transparent sticker for Main Character cutouts OR crisp rounded card for scenes/memes
-    img_path = str(beat.get("image_path", ""))
-    scaled, transparent_cutout = _load_scaled_asset(img_path, bool(beat.get("is_transparent")))
+    # 3. Centered Visual Asset: Script-related card, Meme reaction card, OR large transparent Main Character cutout
+    img_path = str(beat.get("image_path", "")).strip()
+    char_path = str(beat.get("character_image_path", "")).strip()
+    char_trans_hint = bool(beat.get("character_is_transparent"))
+    scaled, transparent_cutout = _load_scaled_asset(img_path, bool(beat.get("is_transparent"))) if img_path else (None, False)
     if scaled is not None:
         if transparent_cutout:
             max_h = 940
@@ -138,10 +148,10 @@ def _render_single_beat(beat: dict, out_path: Path, out_w: int = 1080, out_h: in
             y = 540 + (max_h - sh) / 2.0
             p.drawImage(int(x), int(y), scaled)
         else:
-            max_h = 820
+            max_h = 740 if char_path else 820
             sw, sh = scaled.width(), scaled.height()
             x = (width - sw) / 2.0
-            y = 560 + (max_h - sh) / 2.0
+            y = (500 if char_path else 560) + (max_h - sh) / 2.0
             card_rect = QRectF(x, y, sw, sh)
 
             for pad, alpha in ((20, 48), (11, 80), (4, 115)):
@@ -158,6 +168,49 @@ def _render_single_beat(beat: dict, out_path: Path, out_w: int = 1080, out_h: in
 
             p.setPen(QPen(QColor(255, 255, 255, 200), 4))
             p.drawRoundedRect(card_rect, 22, 22)
+
+    # 4. Consistent Main Character Overlay:
+    #    - If no script/meme card is shown (character-only beat), render prominently centered.
+    #    - If a script/meme card IS shown, composite the character cleanly in bottom-right/left
+    #      so the character stays visually consistent while keeping the gameplay & card clear.
+    if char_path and char_path != img_path:
+        if scaled is None:
+            c_scaled, c_trans = _load_scaled_asset(char_path, char_trans_hint, max_w=780, max_h=960)
+            if c_scaled is not None:
+                cw, ch = c_scaled.width(), c_scaled.height()
+                cx = (width - cw) / 2.0
+                cy = 580 + (960 - ch) / 2.0
+                if c_trans:
+                    p.drawImage(int(cx), int(cy), c_scaled)
+                else:
+                    crect = QRectF(cx, cy, cw, ch)
+                    clip = QPainterPath()
+                    clip.addRoundedRect(crect, 24, 24)
+                    p.save()
+                    p.setClipPath(clip)
+                    p.drawImage(int(cx), int(cy), c_scaled)
+                    p.restore()
+                    p.setPen(QPen(QColor(250, 204, 21, 220), 5))
+                    p.drawRoundedRect(crect, 24, 24)
+        else:
+            c_scaled, c_trans = _load_scaled_asset(char_path, char_trans_hint, max_w=380, max_h=460)
+            if c_scaled is not None:
+                cw, ch = c_scaled.width(), c_scaled.height()
+                align_right = (int(beat.get("beat_index", 0)) % 2 == 0)
+                cx = width - cw - 36 if align_right else 36
+                cy = height - ch - 110
+                if c_trans:
+                    p.drawImage(int(cx), int(cy), c_scaled)
+                else:
+                    crect = QRectF(cx, cy, cw, ch)
+                    clip = QPainterPath()
+                    clip.addRoundedRect(crect, 20, 20)
+                    p.save()
+                    p.setClipPath(clip)
+                    p.drawImage(int(cx), int(cy), c_scaled)
+                    p.restore()
+                    p.setPen(QPen(QColor(250, 204, 21, 215), 4))
+                    p.drawRoundedRect(crect, 20, 20)
 
     p.end()
     canvas.save(str(out_path), "PNG", 90)

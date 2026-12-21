@@ -104,7 +104,13 @@ def launch_production_task(project_id: str, auto_publish: bool = False) -> async
     return task
 
 
-async def run_production_stage(project_id: str, worker_name: str | None = None, auto_publish: bool = False, publish_mode: str = "auto") -> None:
+async def run_production_stage(
+    project_id: str,
+    worker_name: str | None = None,
+    auto_publish: bool = False,
+    publish_mode: str = "auto",
+    strict_uploaded_only: bool = False,
+) -> None:
     """Take an approved project through Mika/Rio (Voice -> Match Images -> Edit Parkour) -> Omar -> Gallery/Publish."""
     wname = worker_name or _pick_free_worker()
     async with _WORKER_LOCKS[wname]:
@@ -128,18 +134,24 @@ async def run_production_stage(project_id: str, worker_name: str | None = None, 
             update_agent_state(wname, status_text="Coordinating with Pixel...", progress=15, target_zone="production", carrying="script")
             log_activity(wname, f'{wname} is making "{title}"', project_id=project_id)
 
-            # 1b. Pixel (Web Image Scout): Check existing Image Pack first, search Minecraft-only web images for gaps
+            # 1b. Pixel (Web Image Scout): Skip external web scouting in strict uploaded-library mode
             _check_not_cancelled()
-            _update_project(project_id, current_stage="Scout imgs", stage_progress=35, stage_detail="Pixel is analyzing Image Pack & hunting Minecraft images...")
-            scout_res = await scout_images_for_script(project_id, title, script_obj)
-            beat_hints = scout_res.get("beat_hints") or {}
-            beat_entities = scout_res.get("beat_entities") or {}
-            await roam_and_audit_employee(
-                "Pixel",
-                f"Scouted {len(scout_res.get('scouted_images', []))} MC imgs & mapped {len(beat_hints)} pack hits cleanly",
-                passed=True,
-                project_id=project_id,
-            )
+            beat_hints: dict[int, str] = {}
+            beat_entities: dict[int, str] = {}
+            if strict_uploaded_only:
+                _update_project(project_id, current_stage="Scout imgs", stage_progress=35, stage_detail="Strict 3-category mode: using uploaded Image Library only...")
+                log_activity("Pixel", "Strict uploaded-library mode enabled — skipping random external web scouting.", project_id=project_id)
+            else:
+                _update_project(project_id, current_stage="Scout imgs", stage_progress=35, stage_detail="Pixel is analyzing Image Pack & hunting Minecraft images...")
+                scout_res = await scout_images_for_script(project_id, title, script_obj)
+                beat_hints = scout_res.get("beat_hints") or {}
+                beat_entities = scout_res.get("beat_entities") or {}
+                await roam_and_audit_employee(
+                    "Pixel",
+                    f"Scouted {len(scout_res.get('scouted_images', []))} MC imgs & mapped {len(beat_hints)} pack hits cleanly",
+                    passed=True,
+                    project_id=project_id,
+                )
 
             # 2. Hinglish Voiceover + Voice Changer FX
             _check_not_cancelled()
@@ -180,7 +192,11 @@ async def run_production_stage(project_id: str, worker_name: str | None = None, 
                 beat_entities=beat_entities,
             )
             # Mira verifies visual non-repeat invariant & meme+character diversity live
-            non_rep_ids = [b["image_id"] for b in matched_beats if b.get("asset_role") not in ("main_character", "meme_reaction")]
+            non_rep_ids = [
+                b["image_id"]
+                for b in matched_beats
+                if b.get("image_id") and b.get("asset_role") not in ("main_character", "meme_reaction", "gameplay_only")
+            ]
             has_dup_topic = len(non_rep_ids) != len(set(non_rep_ids))
             meme_cnt = sum(1 for b in matched_beats if b.get("asset_role") == "meme_reaction")
             await roam_and_audit_employee(
@@ -302,6 +318,7 @@ async def run_full_autonomous_cycle(
     wait_for_completion: bool = False,
     publish_mode: str = "auto",
     avoid_topics: list[str] | None = None,
+    strict_uploaded_only: bool = False,
 ) -> dict[str, Any]:
     """Run Nova -> Echo -> Max (auto-retrying whenever a script is rejected) -> Pixel -> Mika/Rio -> Vex -> Omar -> Gallery."""
     from backend.db import set_setting
@@ -447,7 +464,15 @@ async def run_full_autonomous_cycle(
 
         _update_project(project_id, status="approved", stage_progress=100, stage_detail="Queued for Pixel & Mika/Rio...")
         worker = _pick_free_worker()
-        task = asyncio.create_task(run_production_stage(project_id, worker_name=worker, auto_publish=auto_publish, publish_mode=publish_mode))
+        task = asyncio.create_task(
+            run_production_stage(
+                project_id,
+                worker_name=worker,
+                auto_publish=auto_publish,
+                publish_mode=publish_mode,
+                strict_uploaded_only=strict_uploaded_only,
+            )
+        )
         _RUNNING_TASKS[project_id] = task
         task.add_done_callback(lambda _t: _RUNNING_TASKS.pop(project_id, None))
         if wait_for_completion:

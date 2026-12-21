@@ -345,8 +345,10 @@ def restore_media_files_sync() -> None:
 
 def ensure_local_file_from_supabase(local_path: Path) -> bool:
     """On-demand low-RAM restore for a gameplay/image file if needed before background restore completes."""
-    if local_path.exists() and local_path.stat().st_size > 0:
+    if local_path.exists() and local_path.stat().st_size >= 64:
         return True
+    if local_path.exists():
+        local_path.unlink(missing_ok=True)
     creds = _supabase_creds()
     if not creds:
         return False

@@ -305,6 +305,16 @@ def init_db() -> None:
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS gameplay_rotation_state (
+                id TEXT PRIMARY KEY,
+                cycle_number INTEGER NOT NULL DEFAULT 1,
+                queue_json TEXT NOT NULL DEFAULT '[]',
+                used_ids_json TEXT NOT NULL DEFAULT '[]',
+                last_gameplay_id TEXT NOT NULL DEFAULT '',
+                version INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS cloud_job_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 job_id TEXT NOT NULL,

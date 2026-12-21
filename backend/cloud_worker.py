@@ -195,6 +195,7 @@ async def _execute_daily_short_job(job: dict[str, Any], worker_id: str) -> dict[
         auto_publish=False,
         wait_for_completion=True,
         avoid_topics=avoid_topics,
+        strict_uploaded_only=True,
     )
     project_id = str(res.get("project_id") or "")
     if not project_id:
