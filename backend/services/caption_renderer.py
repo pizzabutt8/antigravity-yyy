@@ -140,19 +140,22 @@ def _render_single_beat(beat: dict, out_path: Path, out_w: int = 1080, out_h: in
     char_path = str(beat.get("character_image_path", "")).strip()
     char_trans_hint = bool(beat.get("character_is_transparent"))
     scaled, transparent_cutout = _load_scaled_asset(img_path, bool(beat.get("is_transparent"))) if img_path else (None, False)
+    card_bottom_y: float | None = None
     if scaled is not None:
         if transparent_cutout:
-            max_h = 940
+            max_h = 840 if char_path else 940
             sw, sh = scaled.width(), scaled.height()
             x = (width - sw) / 2.0
-            y = 540 + (max_h - sh) / 2.0
+            y = (470 if char_path else 540) + (max_h - sh) / 2.0
             p.drawImage(int(x), int(y), scaled)
+            card_bottom_y = y + sh
         else:
-            max_h = 740 if char_path else 820
+            max_h = 720 if char_path else 820
             sw, sh = scaled.width(), scaled.height()
             x = (width - sw) / 2.0
-            y = (500 if char_path else 560) + (max_h - sh) / 2.0
+            y = (480 if char_path else 560) + (max_h - sh) / 2.0
             card_rect = QRectF(x, y, sw, sh)
+            card_bottom_y = card_rect.bottom()
 
             for pad, alpha in ((20, 48), (11, 80), (4, 115)):
                 sh_path = QPainterPath()
@@ -171,8 +174,9 @@ def _render_single_beat(beat: dict, out_path: Path, out_w: int = 1080, out_h: in
 
     # 4. Consistent Main Character Overlay:
     #    - If no script/meme card is shown (character-only beat), render prominently centered.
-    #    - If a script/meme card IS shown, composite the character cleanly in bottom-right/left
-    #      so the character stays visually consistent while keeping the gameplay & card clear.
+    #    - If a script/meme card IS shown, ALWAYS anchor the character horizontally centered
+    #      right at the bottom-center edge of the image card (overlapping slightly, clear of
+    #      bottom player controls — never drifting to bottom-left/bottom-right corners).
     if char_path and char_path != img_path:
         if scaled is None:
             c_scaled, c_trans = _load_scaled_asset(char_path, char_trans_hint, max_w=780, max_h=960)
@@ -193,12 +197,13 @@ def _render_single_beat(beat: dict, out_path: Path, out_w: int = 1080, out_h: in
                     p.setPen(QPen(QColor(250, 204, 21, 220), 5))
                     p.drawRoundedRect(crect, 24, 24)
         else:
-            c_scaled, c_trans = _load_scaled_asset(char_path, char_trans_hint, max_w=380, max_h=460)
+            c_scaled, c_trans = _load_scaled_asset(char_path, char_trans_hint, max_w=460, max_h=520)
             if c_scaled is not None:
                 cw, ch = c_scaled.width(), c_scaled.height()
-                align_right = (int(beat.get("beat_index", 0)) % 2 == 0)
-                cx = width - cw - 36 if align_right else 36
-                cy = height - ch - 110
+                cx = (width - cw) / 2.0
+                anchor_y = card_bottom_y if card_bottom_y is not None else 1120.0
+                overlap = int(ch * 0.22)
+                cy = min(anchor_y - overlap, height - ch - 150)
                 if c_trans:
                     p.drawImage(int(cx), int(cy), c_scaled)
                 else:
