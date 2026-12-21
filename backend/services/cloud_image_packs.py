@@ -150,17 +150,19 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'cloud_heuristic', ?)
             added += 1
 
         # Refresh counts on cloud packs
+               # Refresh counts on cloud packs
         for pid in pack_map:
-            cnt = conn.execute("SELECT COUNT(*) FROM image_assets WHERE pack_id = ?", (pid,)).fetchone()[0]
-           analyzed_cnt = conn.execute(
-    "SELECT COUNT(*) FROM image_assets WHERE pack_id = ? AND analyzed = 1",
-    (pid,),
-).fetchone()[0]
+            cnt = conn.execute(
+                "SELECT COUNT(*) FROM image_assets WHERE pack_id = ?",
+                (pid,),
+            ).fetchone()[0]
 
-conn.execute(
-    "UPDATE image_packs SET total_images = ?, analyzed_images = ?, updated_at = ? WHERE id = ?",
-    (cnt, analyzed_cnt, now, pid),
-)
+            analyzed_cnt = conn.execute(
+                "SELECT COUNT(*) FROM image_assets WHERE pack_id = ? AND analyzed = 1",
+                (pid,),
+            ).fetchone()[0]
 
-    print(f"[cloud_image_packs] Synced {len(packs)} cloud pack(s), registered {added} new image(s), {disabled_count} disabled.", flush=True)
-    return {"ok": True, "packs": len(packs), "added": added, "disabled": disabled_count}
+            conn.execute(
+                "UPDATE image_packs SET total_images = ?, analyzed_images = ?, updated_at = ? WHERE id = ?",
+                (cnt, analyzed_cnt, now, pid),
+            )
