@@ -307,6 +307,55 @@ class MediaPipelineTests(unittest.TestCase):
         bad = validate_and_save_visual_plan({"scenes": [{"beat_index": 0, "selected_category": "script_related", "relevance_score": 1.0}]})
         self.assertFalse(bad["validation"]["ok"])
 
+    def test_cross_os_stale_path_repair_and_emotion_only_meme(self) -> None:
+        import backend.services.media_verifier as mv_mod
+
+        fake_img_dir = self.root / "runtime_image_pack"
+        fake_gp_dir = self.root / "runtime_gameplay"
+        fake_img_dir.mkdir(parents=True, exist_ok=True)
+        fake_gp_dir.mkdir(parents=True, exist_ok=True)
+
+        char_file = _make_png(fake_img_dir / "characters" / "avatar_pose_01.png", (0, 0, 0, 0))
+        meme_file = _make_png(fake_img_dir / "memes" / "img_99.png", (200, 40, 40, 255))
+        gp_file = fake_gp_dir / "parkour_01.mp4"
+        gp_file.write_bytes(b"0" * 8192)
+
+        # Store STALE Windows and Render absolute paths in SQLite (exactly like live studio.db!)
+        self._insert_image_asset(
+            "img_stale_char", "avatar_pose_01.png",
+            Path(r"C:\Users\old_pc\lapemint\data\image_pack\characters\avatar_pose_01.png"),
+            asset_role="other",  # Also verify 'other' inside /characters/ is rescued!
+            caption="Asset image", keywords=["asset"], emotions=["shocked"], is_transparent=1,
+        )
+        self._insert_image_asset(
+            "img_stale_meme", "img_99.png",
+            Path("/opt/render/project/src/data/image_pack/memes/img_99.png"),
+            asset_role="other",  # Also verify 'other' inside /memes/ is rescued!
+            caption="Reaction asset", keywords=["img"], emotions=["shocked"], is_transparent=0,
+        )
+        self._insert_gameplay("gp_stale", "Render Clip", "/opt/render/project/src/data/gameplay/parkour_01.mp4", is_active=1)
+
+        with patch.object(mv_mod, "IMAGE_PACK_DIR", fake_img_dir), \
+             patch.object(mv_mod, "GAMEPLAY_DIR", fake_gp_dir):
+            rep = mv_mod.repair_stale_media_paths_in_sqlite()
+            self.assertEqual(rep["images_ok"], 2)
+            self.assertEqual(rep["images_remapped"], 2)
+            self.assertEqual(rep["gameplay_ok"], 1)
+            self.assertEqual(rep["gameplay_remapped"], 1)
+
+            beats = [
+                {"spoken_text_roman": "Shuru mein ek normal intro tha", "caption_text": "INTRO", "emotion": "curious", "start_sec": 0.0, "end_sec": 1.5},
+                {"spoken_text_roman": "Aur bhai mera dimag ghoom gaya!", "caption_text": "OH NO!", "emotion": "shocked", "start_sec": 1.5, "end_sec": 3.0},
+            ]
+            matched = asyncio.run(match_images_to_beats(beats, use_llm_refine=False))
+            # Rescued main character must appear on EVERY beat
+            for b in matched:
+                self.assertEqual(b["character_image_path"], str(char_file))
+            # Emotion-only meme (no filename keywords) must now pass MIN_MEME_RELEVANCE on the shocked beat!
+            self.assertEqual(matched[1]["selected_category"], "meme")
+            self.assertEqual(matched[1]["image_path"], str(meme_file))
+            self.assertGreaterEqual(matched[1]["relevance_score"], MIN_MEME_RELEVANCE)
+
 
 if __name__ == "__main__":
     unittest.main()

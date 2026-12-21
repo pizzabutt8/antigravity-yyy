@@ -185,6 +185,8 @@ async def _execute_daily_short_job(job: dict[str, Any], worker_id: str) -> dict[
 
     # Ensure media assets (including newly uploaded Supabase cloud image packs) are restored locally
     await asyncio.to_thread(restore_media_files_sync)
+    from backend.services.media_verifier import repair_stale_media_paths_in_sqlite
+    await asyncio.to_thread(repair_stale_media_paths_in_sqlite)
     from backend.services.cloud_image_packs import sync_cloud_image_packs_to_sqlite
     await asyncio.to_thread(sync_cloud_image_packs_to_sqlite)
 

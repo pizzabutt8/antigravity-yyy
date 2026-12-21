@@ -21,7 +21,7 @@ from backend.db import get_conn, get_kairo_directives, log_activity, record_agen
 from backend.services.hr_director import get_expert_prompt_brief
 from backend.services.image_indexer import analyze_unanalyzed_images
 from backend.services.llm_router import generate_json
-from backend.services.media_verifier import verify_image_file
+from backend.services.media_verifier import resolve_local_media_path, verify_image_file
 from backend.services.minecraft_taxonomy import extract_minecraft_subjects
 
 REPEATABLE_ROLES = {"main_character", "meme_reaction"}
@@ -31,14 +31,17 @@ MEME_EMOTIONS = {
     "sad", "crying", "laughing", "speechless", "confused", "evil",
 }
 
-MIN_SCRIPT_RELEVANCE = 4.5
-MIN_MEME_RELEVANCE = 7.0
+MIN_SCRIPT_RELEVANCE = 3.2
+MIN_MEME_RELEVANCE = 5.0
 STOPWORDS = {
     "the", "and", "for", "with", "that", "this", "from", "have", "what", "when", "where",
     "bhai", "guys", "kya", "hai", "hain", "tha", "thi", "the", "mein", "andar", "bahar",
     "ek", "aur", "par", "liye", "nahi", "kar", "karo", "hua", "hue", "dekho", "abhi",
     "bahut", "wala", "wali", "wale", "iska", "uska", "yeh", "woh", "jab", "tab", "phir",
     "mein", "ko", "ka", "ki", "ke", "se", "toh", "bhi", "sab", "koi", "kuch", "hot",
+    "gaya", "gayi", "gaye", "raha", "rahi", "karna", "kiya", "baad", "pehle", "jaise",
+    "kyun", "lekin", "bilkul", "sach", "puri", "poora", "bada", "badi", "chota", "choti",
+    "dekha", "suna", "bola", "aaya", "aayi", "hota", "hoti", "hote", "kaun", "kaisa", "kaise",
     "image", "asset", "png", "jpg", "jpeg", "webp", "minecraft", "cimg", "pack",
 }
 
@@ -164,7 +167,7 @@ def _is_meme_appropriate(beat: dict[str, Any], beat_index: int, total_beats: int
     txt = str(beat.get("spoken_text_roman") or beat.get("spoken_text") or beat.get("caption_text") or "").lower()
     if any(m in txt for m in MEME_TEXT_MARKERS):
         return True
-    if emo in ("funny", "laughing", "mind_blown", "speechless"):
+    if emo in ("funny", "laughing", "mind_blown", "speechless", "shocked", "scared", "angry", "confused", "crying"):
         return True
     return False
 
@@ -343,7 +346,7 @@ async def match_images_to_beats(
     with get_conn() as conn:
         rows = conn.execute(
             """
-            SELECT a.* FROM image_assets a
+            SELECT a.*, COALESCE(p.name, '') AS pack_name FROM image_assets a
             LEFT JOIN image_packs p ON p.id = a.pack_id
             WHERE COALESCE(p.status, 'ready') != 'disabled'
             """
@@ -353,27 +356,51 @@ async def match_images_to_beats(
     char_images: list[dict[str, Any]] = []
     meme_images: list[dict[str, Any]] = []
     skipped_invalid = 0
+    skipped_excluded = 0
+    remapped_paths = 0
+    role_rescued = 0
 
     for r in rows:
-        p = Path(str(r["file_path"] or ""))
-        cat = _strict_category(r["asset_role"] or "other")
+        raw_fp = str(r["file_path"] or "")
+        p = resolve_local_media_path(raw_fp, kind="image", file_name=str(r["file_name"] or ""))
+        if p.exists() and str(p) != raw_fp:
+            remapped_paths += 1
+
+        raw_role = str(r["asset_role"] or "other").strip().lower()
+        cat = _strict_category(raw_role)
         if cat == "excluded":
+            skipped_excluded += 1
             continue
+
+        # Rescue misclassified 'other' items ONLY via clear filename/path/pack hints
+        if raw_role in ("other", ""):
+            hint_hay = f"{r['pack_name']} {str(p).replace(chr(92), '/')}".lower()
+            if any(tok in hint_hay for tok in ("main_character", "main character", "/characters/", "/character/", "avatar_")):
+                raw_role = "main_character"
+                cat = "main_character"
+                role_rescued += 1
+            elif any(tok in hint_hay for tok in ("/memes/", "/meme/", "meme_pack", "reaction_meme")):
+                raw_role = "meme_reaction"
+                cat = "meme"
+                role_rescued += 1
+
         ok, _w, _h, is_trans_file, _err = verify_image_file(p)
         if not ok:
             skipped_invalid += 1
             continue
+        raw_tp = str(r["thumb_path"] or "")
+        tp = str(resolve_local_media_path(raw_tp, kind="thumb")) if raw_tp else ""
         item = {
             "id": r["id"],
             "pack_id": r["pack_id"],
             "file_path": str(p),
             "file_name": r["file_name"],
-            "thumb_path": r["thumb_path"],
+            "thumb_path": tp,
             "caption": r["caption"],
             "emotions": json.loads(r["emotions_json"] or "[]"),
             "keywords": json.loads(r["keywords_json"] or "[]"),
             "energy": r["energy"],
-            "asset_role": r["asset_role"] or "other",
+            "asset_role": raw_role,
             "strict_category": cat,
             "is_transparent": bool(r["is_transparent"]) or is_trans_file,
             "analyzed": bool(r["analyzed"]),
@@ -394,7 +421,8 @@ async def match_images_to_beats(
 
     print(
         f"[visual_matcher] Loaded verified library: {len(script_images)} script_related, "
-        f"{len(char_images)} main_character, {len(meme_images)} meme (skipped {skipped_invalid} missing/invalid).",
+        f"{len(char_images)} main_character, {len(meme_images)} meme "
+        f"(remapped {remapped_paths}, rescued_roles {role_rescued}, excluded_sheets {skipped_excluded}, skipped {skipped_invalid} missing/invalid).",
         flush=True,
     )
 
@@ -411,7 +439,7 @@ async def match_images_to_beats(
     plan_scenes: list[dict[str, Any]] = []
     rejected_count = 0
 
-    max_memes = max(1, len(aligned_beats) // 4) if meme_images else 0
+    max_memes = max(2, len(aligned_beats) // 4) if meme_images else 0
     memes_used_total = 0
 
     for idx, beat in enumerate(aligned_beats):
@@ -460,7 +488,18 @@ async def match_images_to_beats(
         selection_reason = "no_relevant_image_keeping_gameplay_clean"
         rejected_low_rel = False
 
-        if best_script and best_script_score >= MIN_SCRIPT_RELEVANCE:
+        beat_wants_meme = str(beat.get("visual_role") or "").lower().strip() == "meme"
+        if best_meme and best_meme_score >= MIN_MEME_RELEVANCE and (
+            beat_wants_meme
+            or not best_script
+            or best_script_score < MIN_SCRIPT_RELEVANCE
+            or (best_script_score < 11.0 and best_meme_score >= best_script_score - 1.0)
+        ):
+            selected_cat = "meme"
+            card_pick = best_meme
+            rel_score = round(best_meme_score, 2)
+            selection_reason = "; ".join(best_meme_reasons) or "selective_meme_match"
+        elif best_script and best_script_score >= MIN_SCRIPT_RELEVANCE:
             selected_cat = "script_related"
             card_pick = best_script
             rel_score = round(best_script_score, 2)

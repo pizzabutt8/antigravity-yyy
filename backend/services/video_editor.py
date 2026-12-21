@@ -196,7 +196,7 @@ async def compose_parkour_short(
     target_fps = 24 if low_mem else 30
 
     from backend.services.gameplay_rotation import verify_video_file
-    from backend.services.media_verifier import download_verified_image_from_supabase
+    from backend.services.media_verifier import download_verified_image_from_supabase, resolve_local_media_path
 
     gp_path: Path | None = None
     gp_dur = 0.0
@@ -224,7 +224,7 @@ async def compose_parkour_short(
                 print(f"[Mika] Skipping Google Drive gameplay {gp['id']}: {exc}", flush=True)
                 continue
         else:
-            cand = Path(gp["file_path"])
+            cand = resolve_local_media_path(gp["file_path"], kind="gameplay")
             if not cand.exists():
                 from backend.services.supabase_backup import ensure_local_file_from_supabase
                 await asyncio.to_thread(ensure_local_file_from_supabase, cand)
@@ -258,9 +258,16 @@ async def compose_parkour_short(
     loaded_ok = 0
     failed_imgs: list[str] = []
     for mp in sorted(all_img_paths):
-        res = await asyncio.to_thread(download_verified_image_from_supabase, Path(mp))
+        resolved_mp = resolve_local_media_path(mp, kind="image")
+        res = await asyncio.to_thread(download_verified_image_from_supabase, resolved_mp)
         if res.get("ok"):
             loaded_ok += 1
+            if str(resolved_mp) != mp:
+                for b in matched_beats:
+                    if b.get("image_path") == mp:
+                        b["image_path"] = str(resolved_mp)
+                    if b.get("character_image_path") == mp:
+                        b["character_image_path"] = str(resolved_mp)
         else:
             failed_imgs.append(f"{Path(mp).name} ({res.get('error')})")
     print(f"[Mika] Image verification: {loaded_ok}/{len(all_img_paths)} valid images ready for render.", flush=True)

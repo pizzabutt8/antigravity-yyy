@@ -10,10 +10,143 @@ from urllib.parse import quote
 import httpx
 from PIL import Image
 
-from backend.config import IMAGE_PACK_DIR, SUPPORTED_IMAGE_EXTS
+from backend.config import GAMEPLAY_DIR, IMAGE_PACK_DIR, SUPPORTED_IMAGE_EXTS, THUMB_CACHE_DIR
 
 BUCKET = "studio-state"
 STREAM_BYTES = 256 * 1024
+
+
+def resolve_local_media_path(raw_path: str | Path, kind: str = "image", file_name: str = "") -> Path:
+    """Resolve stored absolute paths across OS/host migrations (Windows / Render / GitHub Actions).
+
+    Handles both `\\` and `/` separators and remaps `/image_pack/<rel>`, `/gameplay/<rel>`,
+    and `/thumb_cache/<rel>` onto the active runtime directories, with a basename fallback.
+    """
+    raw_str = str(raw_path or "").strip()
+    if raw_str:
+        direct = Path(raw_str)
+        if direct.exists():
+            return direct
+
+    root_map = {
+        "image": (IMAGE_PACK_DIR, "image_pack"),
+        "gameplay": (GAMEPLAY_DIR, "gameplay"),
+        "thumb": (THUMB_CACHE_DIR, "thumb_cache"),
+    }
+    target_root, marker_name = root_map.get(kind, (IMAGE_PACK_DIR, "image_pack"))
+    norm = raw_str.replace("\\", "/")
+    marker = f"/{marker_name}/"
+    if marker in norm:
+        rel = norm.split(marker, 1)[1].lstrip("/")
+        if rel and ".." not in rel.split("/"):
+            cand = target_root / rel
+            if cand.exists():
+                return cand
+    elif norm.startswith(f"{marker_name}/"):
+        rel = norm[len(f"{marker_name}/"):].lstrip("/")
+        if rel and ".." not in rel.split("/"):
+            cand = target_root / rel
+            if cand.exists():
+                return cand
+
+    # Basename fallback inside active target_root (handles flattened/moved folders)
+    fname = (file_name or "").strip()
+    if not fname and norm:
+        fname = norm.rsplit("/", 1)[-1].strip()
+    if fname and target_root.exists():
+        direct_base = target_root / fname
+        if direct_base.exists():
+            return direct_base
+        matches = [p for p in target_root.rglob(fname) if p.is_file()]
+        if matches:
+            return matches[0]
+        # Case-insensitive basename fallback on Linux runners
+        low = fname.lower()
+        for p in target_root.rglob("*"):
+            if p.is_file() and p.name.lower() == low:
+                return p
+
+    # Return remapped candidate path (so Supabase Storage key inference still works!)
+    if marker in norm:
+        rel = norm.split(marker, 1)[1].lstrip("/")
+        if rel and ".." not in rel.split("/"):
+            return target_root / rel
+    if fname:
+        return target_root / fname
+    return Path(raw_str) if raw_str else target_root
+
+
+def repair_stale_media_paths_in_sqlite() -> dict[str, int]:
+    """Remap stale Windows/Render paths in `image_assets` and `gameplay_assets` onto active runtime dirs."""
+    from backend.db import get_conn
+
+    img_fixed = 0
+    img_ok = 0
+    img_missing = 0
+    gp_fixed = 0
+    gp_ok = 0
+    gp_missing = 0
+
+    with get_conn() as conn:
+        img_rows = conn.execute("SELECT id, file_path, file_name, thumb_path FROM image_assets").fetchall()
+        for r in img_rows:
+            orig_fp = str(r["file_path"] or "")
+            resolved = resolve_local_media_path(orig_fp, kind="image", file_name=str(r["file_name"] or ""))
+            orig_tp = str(r["thumb_path"] or "")
+            resolved_tp = resolve_local_media_path(orig_tp, kind="thumb") if orig_tp else Path("")
+            new_fp = str(resolved)
+            new_tp = str(resolved_tp) if orig_tp and resolved_tp.exists() else orig_tp
+
+            if resolved.exists():
+                img_ok += 1
+            else:
+                img_missing += 1
+
+            if (resolved.exists() and new_fp != orig_fp) or (orig_tp and resolved_tp.exists() and new_tp != orig_tp):
+                try:
+                    conn.execute(
+                        "UPDATE image_assets SET file_path = ?, thumb_path = ? WHERE id = ?",
+                        (new_fp if resolved.exists() else orig_fp, new_tp, r["id"]),
+                    )
+                    img_fixed += 1
+                except Exception:
+                    # Handle UNIQUE constraint collision cleanly if duplicate row already owns the resolved path
+                    pass
+
+        gp_rows = conn.execute("SELECT id, title, source_type, file_path FROM gameplay_assets").fetchall()
+        for r in gp_rows:
+            if str(r["source_type"] or "") == "google_drive":
+                gp_ok += 1
+                continue
+            orig_fp = str(r["file_path"] or "")
+            resolved = resolve_local_media_path(orig_fp, kind="gameplay")
+            if resolved.exists():
+                gp_ok += 1
+                if str(resolved) != orig_fp:
+                    try:
+                        conn.execute(
+                            "UPDATE gameplay_assets SET file_path = ? WHERE id = ?",
+                            (str(resolved), r["id"]),
+                        )
+                        gp_fixed += 1
+                    except Exception:
+                        pass
+            else:
+                gp_missing += 1
+
+    print(
+        f"[media_verifier] Path repair: images {img_ok} ready / {img_fixed} remapped / {img_missing} missing; "
+        f"gameplay {gp_ok} ready / {gp_fixed} remapped / {gp_missing} missing.",
+        flush=True,
+    )
+    return {
+        "images_ok": img_ok,
+        "images_remapped": img_fixed,
+        "images_missing": img_missing,
+        "gameplay_ok": gp_ok,
+        "gameplay_remapped": gp_fixed,
+        "gameplay_missing": gp_missing,
+    }
 
 
 def _sb_creds() -> tuple[str, str] | None:
@@ -66,10 +199,12 @@ def infer_storage_key_for_image(local_path: Path) -> str:
         rel = local_path.resolve().relative_to(IMAGE_PACK_DIR.resolve()).as_posix()
         return f"image_pack/{rel}"
     except Exception:
-        posix = local_path.as_posix()
+        posix = str(local_path).replace("\\", "/")
         marker = "/image_pack/"
         if marker in posix:
-            return "image_pack/" + posix.split(marker, 1)[1]
+            return "image_pack/" + posix.split(marker, 1)[1].lstrip("/")
+        if posix.startswith("image_pack/"):
+            return posix
         return ""
 
 
