@@ -2,15 +2,26 @@ name: Lapemint Cloud Scheduler Worker
 
 # Render-free autonomous cloud worker (₹0, no credit card, 4 vCPU / 16 GB RAM on public repos).
 # Runs independently even when your laptop is OFF.
-# Note: GitHub Actions cron may start a few minutes after the exact scheduled minute.
+#
+# Two independent generation triggers (MANDATORY VIDEO REVIEW — NEVER auto-uploads):
+#   A. Manual Run workflow (workflow_dispatch default):
+#      Creates ONE unique manual generation job (`manual:gha:<run_id>`), renders 1 Short,
+#      uploads MP4 + thumbnail to Supabase Storage, and places it in PENDING REVIEW.
+#   B. Scheduled cron:
+#      Generates 1 daily Short when schedule_config.enabled=true and due, OR uploads
+#      videos explicitly approved in VIDEO REVIEW.
 on:
   schedule:
     - cron: '*/15 * * * *'
-    - cron: '0 5 * * *'  # 19:50 IST (Asia/Kolkata) daily Short automation & upload
+    - cron: '0 5 * * *'  # Daily check (actual trigger time/TZ controlled by Supabase cloud_schedule_config)
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Dry run (do not claim/upload jobs)'
+        description: 'Dry run (do not claim/render/upload jobs)'
+        required: false
+        default: 'false'
+      process_queue_only:
+        description: 'Process existing due/approved queue only (do not create a new manual Short)'
         required: false
         default: 'false'
 
@@ -26,7 +37,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - name: Check secrets & due jobs (conserve Actions minutes)
+      - name: Check secrets & trigger mode
         id: precheck
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -39,11 +50,14 @@ jobs:
             echo "should_run=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # Manual workflow_dispatch ALWAYS runs (never skipped by due-job precheck)
           if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$SCHEDULE_CRON" = "0 5 * * *" ]; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           NOW_ISO=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          # Check for due generation/retry jobs OR explicitly approved upload jobs.
+          # Never triggers for pending_review, rejected, or review_limit_reached.
           COUNT=$(curl -sf \
             -H "apikey: $SUPABASE_SECRET_KEY" \
             -H "Authorization: Bearer $SUPABASE_SECRET_KEY" \
@@ -95,9 +109,18 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
+          INPUT_QUEUE_ONLY: ${{ github.event.inputs.process_queue_only }}
         run: |
           EXTRA_ARGS=""
-          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
-            EXTRA_ARGS="--dry-run"
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --dry-run"
           fi
-          python -m backend.cloud_worker --max-jobs 3 $EXTRA_ARGS
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_QUEUE_ONLY" != "true" ]; then
+            echo "Manual workflow_dispatch: creating & processing ONE unique generation job into pending_review."
+            python -m backend.cloud_worker --generate-now --idempotency-key "manual:gha:${GITHUB_RUN_ID}" --max-jobs 1 $EXTRA_ARGS
+          else
+            echo "Scheduled / queue-only mode: processing due generation or approved upload jobs."
+            python -m backend.cloud_worker --max-jobs 3 $EXTRA_ARGS
+          fi
