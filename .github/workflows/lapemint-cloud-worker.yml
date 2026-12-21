@@ -6,7 +6,7 @@ name: Lapemint Cloud Scheduler Worker
 on:
   schedule:
     - cron: '*/15 * * * *'
-    - cron: '51 4 * * *'  # 19:50 IST (Asia/Kolkata) daily Short automation & upload
+    - cron: '0 5 * * *'  # 19:50 IST (Asia/Kolkata) daily Short automation & upload
   workflow_dispatch:
     inputs:
       dry_run:
@@ -39,7 +39,7 @@ jobs:
             echo "should_run=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$SCHEDULE_CRON" = "20 14 * * *" ]; then
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$SCHEDULE_CRON" = "0 5 * * *" ]; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
