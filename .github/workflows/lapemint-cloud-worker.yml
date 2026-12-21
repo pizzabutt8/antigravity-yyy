@@ -47,7 +47,7 @@ jobs:
           COUNT=$(curl -sf \
             -H "apikey: $SUPABASE_SECRET_KEY" \
             -H "Authorization: Bearer $SUPABASE_SECRET_KEY" \
-            "${SUPABASE_URL%/}/rest/v1/cloud_scheduled_jobs?select=id&status=in.(scheduled,retry_pending)&scheduled_for=lte.${NOW_ISO}&limit=1" \
+            "${SUPABASE_URL%/}/rest/v1/cloud_scheduled_jobs?select=id&status=in.(scheduled,approved,retry_pending)&scheduled_for=lte.${NOW_ISO}&limit=1" \
             | python3 -c "import sys,json; print(len(json.load(sys.stdin)))" 2>/dev/null || echo "1")
           if [ "$COUNT" = "0" ]; then
             echo "No due scheduled jobs right now; skipping FFmpeg/pip setup."
