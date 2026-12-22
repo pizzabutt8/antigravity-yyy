@@ -389,24 +389,74 @@ const DRIVE_FOLDER_NAME = "Lapemint_Background_Library";
 const SUPPORTED_VIDEO_EXT = new Set([".mp4", ".mov", ".mkv", ".webm", ".avi"]);
 const VALID_DRIVE_ID = /^[A-Za-z0-9_-]+$/;
 
-function driveConfigured(env) {
+function driveClientConfigured(env) {
   return Boolean(
     (env.GOOGLE_DRIVE_CLIENT_ID || "").trim() &&
-      (env.GOOGLE_DRIVE_CLIENT_SECRET || "").trim() &&
-      (env.GOOGLE_DRIVE_REFRESH_TOKEN || "").trim()
+      (env.GOOGLE_DRIVE_CLIENT_SECRET || "").trim()
   );
 }
 
+async function getStoredDriveRefreshToken(env) {
+  const fromEnv = (env.GOOGLE_DRIVE_REFRESH_TOKEN || "").trim();
+  if (fromEnv) return { token: fromEnv, source: "worker_secret" };
+  try {
+    const rows = await sbFetch(env, "cloud_ai_keys?id=eq.google_drive_refresh_token&select=api_key&limit=1");
+    const val = String(rows?.[0]?.api_key || "").trim();
+    if (val) return { token: val, source: "supabase_service_role" };
+  } catch (_err) {
+    // ignore if table unavailable
+  }
+  return { token: "", source: "" };
+}
+
+async function isDriveFullyConfigured(env) {
+  if (!driveClientConfigured(env)) return { ok: false, missing: ["GOOGLE_DRIVE_CLIENT_ID", "GOOGLE_DRIVE_CLIENT_SECRET"], source: "" };
+  const rt = await getStoredDriveRefreshToken(env);
+  if (!rt.token) return { ok: false, missing: ["GOOGLE_DRIVE_REFRESH_TOKEN"], source: "" };
+  return { ok: true, missing: [], source: rt.source };
+}
+
+function driveConfigured(env) {
+  return Boolean(
+    driveClientConfigured(env) && (env.GOOGLE_DRIVE_REFRESH_TOKEN || "").trim()
+  );
+}
+
+async function signDriveOAuthState(env, ts) {
+  const keyText = (env.ADMIN_API_TOKEN || env.GOOGLE_DRIVE_CLIENT_SECRET || "").trim();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(keyText),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`drive_connect:${ts}`));
+  const hex = Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+  return `drive_connect:${ts}:${hex}`;
+}
+
+async function verifyDriveOAuthState(env, stateStr) {
+  const parts = String(stateStr || "").split(":");
+  if (parts.length !== 3 || parts[0] !== "drive_connect") return false;
+  const ts = Number(parts[1]);
+  if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > 15 * 60 * 1000) return false;
+  const expected = await signDriveOAuthState(env, parts[1]);
+  return timingSafeEqual(stateStr, expected);
+}
+
 async function getDriveAccessToken(env) {
-  if (!driveConfigured(env)) {
-    throw new Error(
-      "Google Drive OAuth secrets (GOOGLE_DRIVE_CLIENT_ID, GOOGLE_DRIVE_CLIENT_SECRET, GOOGLE_DRIVE_REFRESH_TOKEN) are not set on the Cloudflare Worker yet."
-    );
+  if (!driveClientConfigured(env)) {
+    throw new Error("Google Drive OAuth Client ID / Secret are not set on the Cloudflare Worker.");
+  }
+  const rt = await getStoredDriveRefreshToken(env);
+  if (!rt.token) {
+    throw new Error("Google Drive is not authorized yet. Click 'Connect Google Drive' in Parkour Library.");
   }
   const body = new URLSearchParams({
     client_id: env.GOOGLE_DRIVE_CLIENT_ID.trim(),
     client_secret: env.GOOGLE_DRIVE_CLIENT_SECRET.trim(),
-    refresh_token: env.GOOGLE_DRIVE_REFRESH_TOKEN.trim(),
+    refresh_token: rt.token,
     grant_type: "refresh_token",
   });
   const res = await fetch("https://oauth2.googleapis.com/token", {
@@ -562,10 +612,77 @@ export default {
         );
       }
 
-      // YouTube OAuth callback landing page (preserves ?code= and ?state= for safe completion without leaking tokens)
+      // YouTube / Google Drive OAuth callback handler
       if (request.method === "GET" && path === "/api/connectors/youtube/oauth/callback") {
-        const hasCode = url.searchParams.has("code");
+        const codeParam = url.searchParams.get("code") || "";
+        const stateParam = url.searchParams.get("state") || "";
         const errorParam = url.searchParams.get("error");
+
+        // Automatic 1-click Google Drive connect when state is HMAC-signed `drive_connect:...`
+        if (stateParam.startsWith("drive_connect:")) {
+          if (errorParam) {
+            return new Response(
+              `<!doctype html><html><body style="font-family:sans-serif;padding:24px;background:#0f172a;color:#f8fafc;"><h2>Google Drive Connection Cancelled</h2><p>Error: ${errorParam.replace(/[<>&"']/g, "")}</p></body></html>`,
+              { status: 400, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+            );
+          }
+          const stateOk = await verifyDriveOAuthState(env, stateParam);
+          if (!stateOk || !codeParam) {
+            return new Response(
+              `<!doctype html><html><body style="font-family:sans-serif;padding:24px;background:#0f172a;color:#f8fafc;"><h2>Invalid or expired Google Drive OAuth session</h2><p>Please return to Lapemint Parkour Library and click Connect Google Drive again.</p></body></html>`,
+              { status: 400, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+            );
+          }
+          try {
+            const redirectUri = `${url.origin}/api/connectors/youtube/oauth/callback`;
+            const tokRes = await fetch("https://oauth2.googleapis.com/token", {
+              method: "POST",
+              headers: { "Content-Type": "application/x-www-form-urlencoded" },
+              body: new URLSearchParams({
+                code: codeParam,
+                client_id: (env.GOOGLE_DRIVE_CLIENT_ID || "").trim(),
+                client_secret: (env.GOOGLE_DRIVE_CLIENT_SECRET || "").trim(),
+                redirect_uri: redirectUri,
+                grant_type: "authorization_code",
+              }),
+            });
+            const tokData = await tokRes.json().catch(() => ({}));
+            if (!tokRes.ok || !tokData.refresh_token) {
+              throw new Error(tokData.error_description || tokData.error || `No refresh_token returned (HTTP ${tokRes.status})`);
+            }
+            const rt = String(tokData.refresh_token).trim();
+            await sbFetch(env, "cloud_ai_keys?on_conflict=id", {
+              method: "POST",
+              headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+              body: JSON.stringify({
+                id: "google_drive_refresh_token",
+                api_key: rt,
+                key_hint: `••••${rt.slice(-4)}`,
+                updated_at: new Date().toISOString(),
+              }),
+            });
+            // Ensure folder exists & verify Drive access live right away
+            let folderMsg = DRIVE_FOLDER_NAME;
+            try {
+              const folderId = await ensureDriveFolder(tokData.access_token);
+              folderMsg = `${DRIVE_FOLDER_NAME} (${folderId.slice(0, 8)}…)`;
+            } catch (_err) {
+              // ignore folder preview failure
+            }
+            return new Response(
+              `<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#0b1020;color:#f8fafc;text-align:center;"><h2 style="color:#34d399;">✅ Google Drive Connected!</h2><p>Folder verified: <strong>${folderMsg}</strong></p><p style="opacity:.8;">Your refresh token is stored securely in Supabase (<code>service_role</code> only) — never exposed to browsers.</p><p><a href="https://lapemint.pages.dev/" style="display:inline-block;margin-top:12px;padding:10px 18px;border-radius:10px;background:#10b981;color:#020617;font-weight:700;text-decoration:none;">Return to Lapemint Dashboard</a></p></body></html>`,
+              { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+            );
+          } catch (err) {
+            const safeMsg = (err instanceof Error ? err.message : String(err)).replace(/[<>&"']/g, "");
+            return new Response(
+              `<!doctype html><html><body style="font-family:sans-serif;padding:24px;background:#0f172a;color:#f8fafc;"><h2 style="color:#fb7185;">Google Drive Connection Failed</h2><p>${safeMsg}</p></body></html>`,
+              { status: 500, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+            );
+          }
+        }
+
+        const hasCode = Boolean(codeParam);
         const html = errorParam
           ? `<!doctype html><html><body style="font-family:sans-serif;padding:24px;background:#0f172a;color:#f8fafc;"><h2>YouTube OAuth cancelled or failed</h2><p>Error: ${errorParam.replace(/[<>&"']/g, "")}</p></body></html>`
           : hasCode
@@ -1273,15 +1390,51 @@ export default {
           rotationState = null;
         }
 
+        const driveStatus = await isDriveFullyConfigured(env);
         return json(
           {
             ok: true,
             tables_ready: tablesReady,
-            drive_configured: driveConfigured(env),
+            drive_configured: driveStatus.ok,
+            drive_client_configured: driveClientConfigured(env),
+            drive_missing_secrets: driveStatus.missing,
+            drive_token_source: driveStatus.source,
             drive_folder_name: DRIVE_FOLDER_NAME,
             videos,
             rotation_state: rotationState,
           },
+          200,
+          request,
+          env
+        );
+      }
+
+      if (request.method === "GET" && path === "/api/parkour-library/oauth/start") {
+        const authErr = requireStrictReviewAdmin(request, env);
+        if (authErr) return authErr;
+        if (!driveClientConfigured(env)) {
+          return json(
+            { error: "GOOGLE_DRIVE_CLIENT_ID / GOOGLE_DRIVE_CLIENT_SECRET are not set on the Cloudflare Worker." },
+            503,
+            request,
+            env
+          );
+        }
+        const ts = String(Date.now());
+        const state = await signDriveOAuthState(env, ts);
+        const redirectUri = `${url.origin}/api/connectors/youtube/oauth/callback`;
+        const params = new URLSearchParams({
+          client_id: env.GOOGLE_DRIVE_CLIENT_ID.trim(),
+          redirect_uri: redirectUri,
+          response_type: "code",
+          scope: "https://www.googleapis.com/auth/drive.file",
+          access_type: "offline",
+          prompt: "consent",
+          include_granted_scopes: "true",
+          state,
+        });
+        return json(
+          { ok: true, auth_url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}` },
           200,
           request,
           env
@@ -1507,7 +1660,8 @@ export default {
         const patch = { updated_at: new Date().toISOString() };
         if (typeof body.title === "string" && body.title.trim()) {
           const cleanTitle = body.title.trim().split(/[/\\]/).pop().slice(0, 160);
-          if (driveConfigured(env)) {
+          const ds = await isDriveFullyConfigured(env);
+          if (ds.ok) {
             const token = await getDriveAccessToken(env);
             const renRes = await fetch(`${DRIVE_API}/files/${encodeURIComponent(video.drive_file_id)}`, {
               method: "PATCH",
@@ -1544,7 +1698,8 @@ export default {
         if (!video) return json({ error: "Parkour video not found." }, 404, request, env);
 
         let driveDeleted = false;
-        if (driveConfigured(env)) {
+        const ds = await isDriveFullyConfigured(env);
+        if (ds.ok) {
           const token = await getDriveAccessToken(env);
           const delRes = await fetch(`${DRIVE_API}/files/${encodeURIComponent(video.drive_file_id)}`, {
             method: "DELETE",

@@ -403,6 +403,9 @@ export const api = {
       ok: boolean;
       tables_ready: boolean;
       drive_configured: boolean;
+      drive_client_configured?: boolean;
+      drive_missing_secrets?: string[];
+      drive_token_source?: string;
       drive_folder_name: string;
       drive_error?: string;
       videos: any[];
@@ -415,6 +418,8 @@ export const api = {
         used_ids: string[];
       } | null;
     }>('/api/parkour-library'),
+  startParkourDriveOAuth: () =>
+    req<{ ok: boolean; auth_url: string }>('/api/parkour-library/oauth/start'),
   syncParkourLibrary: () =>
     req<{ ok: boolean; synced: number; removed: number; videos: any[] }>('/api/parkour-library/sync', {
       method: 'POST',

@@ -46,6 +46,9 @@ export const ParkourLibraryView: React.FC = () => {
 
   const [tablesReady, setTablesReady] = useState(true);
   const [driveConfigured, setDriveConfigured] = useState(false);
+  const [driveClientConfigured, setDriveClientConfigured] = useState(false);
+  const [driveMissing, setDriveMissing] = useState<string[]>([]);
+  const [connectingDrive, setConnectingDrive] = useState(false);
   const [folderName, setFolderName] = useState('Lapemint_Background_Library');
   const [videos, setVideos] = useState<any[]>([]);
   const [rotation, setRotation] = useState<any>(null);
@@ -72,6 +75,8 @@ export const ParkourLibraryView: React.FC = () => {
       const res = await api.getParkourLibrary();
       setTablesReady(res.tables_ready !== false);
       setDriveConfigured(Boolean(res.drive_configured));
+      setDriveClientConfigured(Boolean(res.drive_client_configured));
+      setDriveMissing(res.drive_missing_secrets || []);
       setFolderName(res.drive_folder_name || 'Lapemint_Background_Library');
       setVideos(res.videos || []);
       setRotation(res.rotation_state || null);
@@ -346,16 +351,42 @@ export const ParkourLibraryView: React.FC = () => {
       )}
 
       {!driveConfigured && (
-        <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/40 text-xs text-amber-200 space-y-1">
+        <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/40 text-xs text-amber-200 space-y-2.5">
           <div className="font-bold flex items-center gap-1.5">
             <AlertTriangle className="w-4 h-4 shrink-0" />
-            Worker Google Drive OAuth secrets required for browser uploads & previews
+            {driveClientConfigured
+              ? 'One-click Google Drive approval needed for browser uploads & previews'
+              : `Missing Worker secrets: ${driveMissing.join(', ') || 'GOOGLE_DRIVE_CLIENT_ID, GOOGLE_DRIVE_CLIENT_SECRET'}`}
           </div>
-          <p className="text-amber-200/85">
-            Set <code>GOOGLE_DRIVE_CLIENT_ID</code>, <code>GOOGLE_DRIVE_CLIENT_SECRET</code>, and{' '}
-            <code>GOOGLE_DRIVE_REFRESH_TOKEN</code> on your Cloudflare Worker via{' '}
-            <code>npx wrangler secret put &lt;NAME&gt;</code>. GitHub Actions already uses your encrypted Google OAuth token in Supabase to sync and download Drive videos during rendering.
-          </p>
+          {driveClientConfigured ? (
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                disabled={connectingDrive}
+                onClick={async () => {
+                  setConnectingDrive(true);
+                  setError('');
+                  try {
+                    const res = await api.startParkourDriveOAuth();
+                    window.location.href = res.auth_url;
+                  } catch (err: any) {
+                    setError(err.message || 'Could not start Google Drive sign-in.');
+                    setConnectingDrive(false);
+                  }
+                }}
+                className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-extrabold text-xs cursor-pointer"
+              >
+                {connectingDrive ? 'Opening Google...' : 'Connect Google Drive (1-Click)'}
+              </button>
+              <span className="text-amber-200/80 text-[11px]">
+                Uses your saved Lapemint Google OAuth client (`balmy-coral-517807-j8`) — stores the refresh token securely in Supabase (<code>service_role</code> only).
+              </span>
+            </div>
+          ) : (
+            <p className="text-amber-200/85">
+              Set <code>GOOGLE_DRIVE_CLIENT_ID</code> and <code>GOOGLE_DRIVE_CLIENT_SECRET</code> on your Cloudflare Worker first.
+            </p>
+          )}
         </div>
       )}
 
