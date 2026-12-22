@@ -118,11 +118,13 @@ def sync_cloud_image_packs_to_sqlite(*, download_missing: bool = True) -> dict[s
                 continue
             pack_info = pack_map.get(pid) or {}
             pack_enabled = bool(pack_info.get("enabled", True)) and bool(a.get("enabled", True))
-            if not pack_enabled:
-                continue
-
             rel = storage_key[len("image_pack/"):]
             local_path = IMAGE_PACK_DIR / rel
+            if not pack_enabled:
+                # Ensure disabled individual cloud images are removed from active SQLite pool
+                conn.execute("DELETE FROM image_assets WHERE file_path = ?", (str(local_path),))
+                continue
+
             if local_path.suffix.lower() not in SUPPORTED_IMAGE_EXTS:
                 continue
 

@@ -50,9 +50,13 @@ export const CloudImagePackLibrary: React.FC = () => {
   const [editingName, setEditingName] = useState('');
 
   const [uploading, setUploading] = useState(false);
-  const [progress, setProgress] = useState({ done: 0, total: 0, skipped: 0, failed: 0, current: '' });
+  const [progress, setProgress] = useState({ done: 0, total: 0, skipped: 0, failed: 0, filePct: 0, current: '' });
+  const [showAllPreviews, setShowAllPreviews] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
   const [errMsg, setErrMsg] = useState('');
+  const [uploadErrors, setUploadErrors] = useState<string[]>([]);
+  const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
+  const MAX_ZIP_UNCOMPRESSED_BYTES = 250 * 1024 * 1024;
 
   const load = async () => {
     setLoading(true);
@@ -146,26 +150,53 @@ export const CloudImagePackLibrary: React.FC = () => {
     }
   };
 
-  const extractUploadQueue = async (files: FileList): Promise<File[]> => {
+  const extractUploadQueue = async (files: FileList): Promise<{ queue: File[]; warnings: string[] }> => {
     const queue: File[] = [];
+    const warnings: string[] = [];
     for (const f of Array.from(files)) {
       const ext = extOf(f.name);
       if (ext === '.zip') {
+        if (f.size > MAX_ZIP_UNCOMPRESSED_BYTES) {
+          warnings.push(`${f.name}: ZIP archive exceeds 250 MB browser limit (${fmtBytes(f.size)}). Split into smaller ZIPs.`);
+          continue;
+        }
         const zip = await JSZip.loadAsync(f);
+        let zipBytes = 0;
         for (const [entryName, entry] of Object.entries(zip.files)) {
           if (entry.dir) continue;
           if (entryName.startsWith('__MACOSX/') || entryName.includes('/.')) continue;
           const e = extOf(entryName);
           if (!ALLOWED_EXT.includes(e)) continue;
           const blob = await entry.async('blob');
+          zipBytes += blob.size;
+          if (zipBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
+            warnings.push(`${f.name}: Stopped extracting after 250 MB uncompressed limit to protect browser memory.`);
+            break;
+          }
           const cleanBase = entryName.split('/').pop() || 'image.png';
+          if (blob.size > MAX_IMAGE_BYTES) {
+            warnings.push(`${cleanBase}: Exceeds 15 MB per-image limit (${fmtBytes(blob.size)}).`);
+            continue;
+          }
+          if (blob.size === 0) {
+            warnings.push(`${cleanBase}: File is empty (0 bytes).`);
+            continue;
+          }
           queue.push(new File([blob], cleanBase, { type: mimeFromExt(cleanBase) }));
         }
       } else if (ALLOWED_EXT.includes(ext)) {
-        queue.push(f);
+        if (f.size > MAX_IMAGE_BYTES) {
+          warnings.push(`${f.name}: Exceeds 15 MB per-image limit (${fmtBytes(f.size)}).`);
+        } else if (f.size === 0) {
+          warnings.push(`${f.name}: File is empty (0 bytes).`);
+        } else {
+          queue.push(f);
+        }
+      } else {
+        warnings.push(`${f.name}: Unsupported type '${ext || 'unknown'}'. Allowed: PNG, JPG, JPEG, WEBP, or .ZIP.`);
       }
     }
-    return queue;
+    return { queue, warnings };
   };
 
   const handleUpload = async (fileList: FileList | null) => {
@@ -176,30 +207,45 @@ export const CloudImagePackLibrary: React.FC = () => {
     }
     setUploading(true);
     setErrMsg('');
+    setUploadErrors([]);
     setStatusMsg('Preparing files / extracting ZIP...');
     try {
-      const queue = await extractUploadQueue(fileList);
+      const { queue, warnings } = await extractUploadQueue(fileList);
+      const allErrors = [...warnings];
       if (queue.length === 0) {
-        setErrMsg('No supported images found. Allowed: PNG, JPG, JPEG, WEBP (or .zip containing them).');
+        setUploadErrors(allErrors);
+        setErrMsg(
+          allErrors[0] ||
+            'No supported images found. Allowed: PNG, JPG, JPEG, WEBP (max 15 MB each, or .zip containing them).'
+        );
         setUploading(false);
         return;
       }
       let done = 0;
       let skipped = 0;
-      let failed = 0;
-      setProgress({ done: 0, total: queue.length, skipped: 0, failed: 0, current: '' });
+      let failed = warnings.length;
+      setProgress({ done: 0, total: queue.length, skipped: 0, failed, filePct: 0, current: '' });
       for (const file of queue) {
-        setProgress((p) => ({ ...p, current: file.name }));
+        setProgress((p) => ({ ...p, current: file.name, filePct: 0 }));
         try {
-          const res = await api.uploadCloudImageFile(selectedPackId, file);
+          const res = await api.uploadCloudImageFile(selectedPackId, file, (pct) => {
+            setProgress((p) => ({ ...p, filePct: pct }));
+          });
           if (res.duplicate) skipped += 1;
           else done += 1;
         } catch (err: any) {
           failed += 1;
-          setErrMsg(`${file.name}: ${err.message}`);
+          const msg =
+            err?.status === 401
+              ? 'Unauthorized (401): Unlock with your ADMIN_API_TOKEN first.'
+              : err.message || 'Upload failed';
+          allErrors.push(`${file.name}: ${msg}`);
+          setErrMsg(`${file.name}: ${msg}`);
+          if (err?.status === 401) break;
         }
-        setProgress({ done, total: queue.length, skipped, failed, current: file.name });
+        setProgress({ done, total: queue.length, skipped, failed, filePct: 100, current: file.name });
       }
+      setUploadErrors(allErrors);
       setStatusMsg(`Upload complete: ${done} added, ${skipped} duplicate(s) skipped, ${failed} failed.`);
       await load();
     } catch (err: any) {
@@ -244,7 +290,16 @@ export const CloudImagePackLibrary: React.FC = () => {
       )}
 
       {errMsg && (
-        <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/40 text-xs text-rose-200">{errMsg}</div>
+        <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/40 text-xs text-rose-200 space-y-1">
+          <div>{errMsg}</div>
+          {uploadErrors.length > 1 && (
+            <ul className="list-disc pl-4 text-[11px] text-rose-300/90 max-h-28 overflow-y-auto">
+              {uploadErrors.slice(0, 15).map((e, i) => (
+                <li key={i}>{e}</li>
+              ))}
+            </ul>
+          )}
+        </div>
       )}
       {statusMsg && (
         <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/40 text-xs text-emerald-200 flex items-center gap-1.5">
@@ -409,9 +464,11 @@ export const CloudImagePackLibrary: React.FC = () => {
       {uploading && (
         <div className="space-y-1">
           <div className="flex justify-between text-[11px] text-slate-300">
-            <span>Uploading: {progress.current}</span>
             <span>
-              {progress.done + progress.skipped + progress.failed}/{progress.total}
+              Uploading: {progress.current} ({progress.filePct}%)
+            </span>
+            <span>
+              {Math.min(progress.total, progress.done + progress.skipped + progress.failed)}/{progress.total}
             </span>
           </div>
           <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
@@ -419,7 +476,16 @@ export const CloudImagePackLibrary: React.FC = () => {
               className="h-full bg-cyan-400 transition-all"
               style={{
                 width: `${
-                  progress.total ? Math.round(((progress.done + progress.skipped + progress.failed) / progress.total) * 100) : 0
+                  progress.total
+                    ? Math.min(
+                        100,
+                        Math.round(
+                          ((progress.done + progress.skipped + progress.failed + progress.filePct / 100) /
+                            progress.total) *
+                            100
+                        )
+                      )
+                    : 0
                 }%`,
               }}
             />
@@ -430,14 +496,25 @@ export const CloudImagePackLibrary: React.FC = () => {
       {/* Preview Grid for Selected Pack */}
       {activePack && (activePack.images || []).length > 0 && (
         <div className="space-y-2">
-          <div className="flex items-center gap-2 text-xs text-slate-300 font-semibold">
-            <ImageIcon className="w-4 h-4 text-cyan-400" />
-            <span>
-              Preview: {activePack.name} ({activePack.images.length} shown)
-            </span>
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-300 font-semibold">
+            <div className="flex items-center gap-2">
+              <ImageIcon className="w-4 h-4 text-cyan-400" />
+              <span>
+                Preview: {activePack.name} ({showAllPreviews ? activePack.images.length : Math.min(32, activePack.images.length)} of {activePack.images.length} shown)
+              </span>
+            </div>
+            {activePack.images.length > 32 && (
+              <button
+                type="button"
+                onClick={() => setShowAllPreviews((v) => !v)}
+                className="text-[11px] text-cyan-300 hover:underline cursor-pointer"
+              >
+                {showAllPreviews ? 'Show first 32' : `Show all ${activePack.images.length}`}
+              </button>
+            )}
           </div>
           <div className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-8 gap-2">
-            {activePack.images.slice(0, 32).map((img: any) => (
+            {(showAllPreviews ? activePack.images : activePack.images.slice(0, 32)).map((img: any) => (
               <div key={img.id} className="relative group rounded-lg overflow-hidden bg-slate-900 border border-slate-800">
                 <img
                   src={api.cloudImagePreviewUrl(img.storage_key)}

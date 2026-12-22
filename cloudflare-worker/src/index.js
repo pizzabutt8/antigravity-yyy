@@ -380,6 +380,158 @@ async function sbStorageDelete(env, keys) {
   });
 }
 
+// ──────────────────────────────────────────────────────────────────
+// Google Drive helpers for Parkour Background Library (server-side only)
+// ──────────────────────────────────────────────────────────────────
+const DRIVE_API = "https://www.googleapis.com/drive/v3";
+const DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
+const DRIVE_FOLDER_NAME = "Lapemint_Background_Library";
+const SUPPORTED_VIDEO_EXT = new Set([".mp4", ".mov", ".mkv", ".webm", ".avi"]);
+const VALID_DRIVE_ID = /^[A-Za-z0-9_-]+$/;
+
+function driveConfigured(env) {
+  return Boolean(
+    (env.GOOGLE_DRIVE_CLIENT_ID || "").trim() &&
+      (env.GOOGLE_DRIVE_CLIENT_SECRET || "").trim() &&
+      (env.GOOGLE_DRIVE_REFRESH_TOKEN || "").trim()
+  );
+}
+
+async function getDriveAccessToken(env) {
+  if (!driveConfigured(env)) {
+    throw new Error(
+      "Google Drive OAuth secrets (GOOGLE_DRIVE_CLIENT_ID, GOOGLE_DRIVE_CLIENT_SECRET, GOOGLE_DRIVE_REFRESH_TOKEN) are not set on the Cloudflare Worker yet."
+    );
+  }
+  const body = new URLSearchParams({
+    client_id: env.GOOGLE_DRIVE_CLIENT_ID.trim(),
+    client_secret: env.GOOGLE_DRIVE_CLIENT_SECRET.trim(),
+    refresh_token: env.GOOGLE_DRIVE_REFRESH_TOKEN.trim(),
+    grant_type: "refresh_token",
+  });
+  const res = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.access_token) {
+    throw new Error(`Google Drive token refresh failed (HTTP ${res.status}): ${data.error_description || data.error || "unknown"}`);
+  }
+  return data.access_token;
+}
+
+function validateDriveUploadUrl(sessionUrl) {
+  let parsed;
+  try {
+    parsed = new URL(sessionUrl);
+  } catch {
+    throw new Error("Invalid Google Drive upload session URL.");
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.hostname !== "www.googleapis.com" ||
+    parsed.username ||
+    parsed.password ||
+    parsed.pathname !== "/upload/drive/v3/files" ||
+    parsed.searchParams.get("uploadType") !== "resumable" ||
+    !parsed.searchParams.get("upload_id")
+  ) {
+    throw new Error("Invalid Google Drive upload session URL.");
+  }
+  return sessionUrl;
+}
+
+async function ensureDriveFolder(accessToken) {
+  const q = `mimeType='application/vnd.google-apps.folder' and name='${DRIVE_FOLDER_NAME}' and trashed=false`;
+  const listRes = await fetch(
+    `${DRIVE_API}/files?q=${encodeURIComponent(q)}&pageSize=20&fields=${encodeURIComponent("files(id,name)")}`,
+    { headers: { Authorization: `Bearer ${accessToken}` } }
+  );
+  if (!listRes.ok) {
+    throw new Error(`Google Drive folder lookup failed (HTTP ${listRes.status})`);
+  }
+  const listData = await listRes.json();
+  if (Array.isArray(listData?.files) && listData.files.length > 0) {
+    return listData.files[0].id;
+  }
+  const createRes = await fetch(`${DRIVE_API}/files?fields=id,name`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      name: DRIVE_FOLDER_NAME,
+      mimeType: "application/vnd.google-apps.folder",
+    }),
+  });
+  if (!createRes.ok) {
+    throw new Error(`Google Drive folder creation failed (HTTP ${createRes.status})`);
+  }
+  const created = await createRes.json();
+  return created.id;
+}
+
+async function listDriveVideos(accessToken, folderId) {
+  const out = [];
+  let pageToken = "";
+  const fields = "nextPageToken,files(id,name,size,mimeType,createdTime,modifiedTime,md5Checksum,webViewLink,thumbnailLink,videoMediaMetadata)";
+  for (let i = 0; i < 20; i += 1) {
+    const qs = new URLSearchParams({
+      q: `'${folderId}' in parents and trashed=false`,
+      pageSize: "200",
+      orderBy: "createdTime desc",
+      fields,
+    });
+    if (pageToken) qs.set("pageToken", pageToken);
+    const res = await fetch(`${DRIVE_API}/files?${qs.toString()}`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!res.ok) {
+      throw new Error(`Google Drive list failed (HTTP ${res.status})`);
+    }
+    const payload = await res.json();
+    for (const item of payload?.files || []) {
+      if (String(item.mimeType || "").startsWith("video/")) {
+        out.push(item);
+      }
+    }
+    pageToken = payload?.nextPageToken || "";
+    if (!pageToken) break;
+  }
+  return out;
+}
+
+async function makeParkourIdFromDriveId(driveFileId) {
+  const bytes = new TextEncoder().encode(String(driveFileId));
+  const hex = await sha256Hex(bytes);
+  return `gp_drive_${hex.slice(0, 12)}`;
+}
+
+async function driveItemToRow(item, existingActive = true) {
+  const id = await makeParkourIdFromDriveId(item.id);
+  const vm = item.videoMediaMetadata || {};
+  return {
+    id,
+    drive_file_id: String(item.id),
+    title: String(item.name || "Background video").slice(0, 160),
+    mime_type: String(item.mimeType || "video/mp4"),
+    file_size_bytes: Number(item.size || 0),
+    duration_sec: Number(vm.durationMillis || 0) / 1000,
+    width: Number(vm.width || 0),
+    height: Number(vm.height || 0),
+    drive_md5_checksum: String(item.md5Checksum || ""),
+    drive_modified_time: String(item.modifiedTime || ""),
+    drive_web_view_link: String(item.webViewLink || ""),
+    thumbnail_url: String(item.thumbnailLink || ""),
+    is_active: existingActive,
+    upload_status: "ready",
+    created_at: item.createdTime || new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -1084,6 +1236,328 @@ export default {
         ]);
         if (!rows || rows.length === 0) return json({ error: "Review job not found." }, 404, request, env);
         return json({ ok: true, job: normalizeReviewJob(rows[0]), runs: runs || [] }, 200, request, env);
+      }
+
+      // ──────────────────────────────────────────────────────────────────
+      // Protected Google Drive Parkour Background Library
+      // Direct resumable browser -> Google Drive transfer (supports 600 MB-1.2 GB+)
+      // ──────────────────────────────────────────────────────────────────
+      if (request.method === "GET" && path === "/api/parkour-library") {
+        const authErr = requireStrictReviewAdmin(request, env);
+        if (authErr) return authErr;
+
+        let tablesReady = true;
+        let videos = [];
+        let rotationState = null;
+        try {
+          videos = (await sbFetch(env, "cloud_parkour_videos?select=*&order=created_at.desc")) || [];
+        } catch (_err) {
+          tablesReady = false;
+        }
+        try {
+          const rotRows = await sbFetch(env, "gameplay_rotation_state?id=eq.default&select=*&limit=1");
+          if (Array.isArray(rotRows) && rotRows[0]) {
+            const rr = rotRows[0];
+            const queueIds = parseJsonArray(rr.queue_json);
+            const usedIds = parseJsonArray(rr.used_ids_json);
+            rotationState = {
+              cycle_number: Number(rr.cycle_number || 1),
+              remaining_in_cycle: queueIds.length,
+              used_count: usedIds.length,
+              last_gameplay_id: String(rr.last_gameplay_id || ""),
+              queue_ids: queueIds,
+              used_ids: usedIds,
+            };
+          }
+        } catch (_err) {
+          rotationState = null;
+        }
+
+        return json(
+          {
+            ok: true,
+            tables_ready: tablesReady,
+            drive_configured: driveConfigured(env),
+            drive_folder_name: DRIVE_FOLDER_NAME,
+            videos,
+            rotation_state: rotationState,
+          },
+          200,
+          request,
+          env
+        );
+      }
+
+      if (request.method === "POST" && path === "/api/parkour-library/sync") {
+        const authErr = requireStrictReviewAdmin(request, env);
+        if (authErr) return authErr;
+
+        const token = await getDriveAccessToken(env);
+        const folderId = await ensureDriveFolder(token);
+        const driveFiles = await listDriveVideos(token, folderId);
+
+        const existingRows = (await sbFetch(env, "cloud_parkour_videos?select=id,drive_file_id,is_active")) || [];
+        const existingByDriveId = new Map(existingRows.map((r) => [r.drive_file_id, r]));
+        const liveDriveIds = new Set(driveFiles.map((f) => String(f.id)));
+
+        let synced = 0;
+        for (const item of driveFiles) {
+          const prev = existingByDriveId.get(String(item.id));
+          const row = await driveItemToRow(item, prev ? Boolean(prev.is_active) : true);
+          await sbFetch(env, "cloud_parkour_videos?on_conflict=drive_file_id", {
+            method: "POST",
+            headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+            body: JSON.stringify(row),
+          });
+          synced += 1;
+        }
+
+        let removed = 0;
+        for (const prev of existingRows) {
+          if (!liveDriveIds.has(prev.drive_file_id)) {
+            await sbFetch(env, `cloud_parkour_videos?id=eq.${encodeURIComponent(prev.id)}`, { method: "DELETE" });
+            removed += 1;
+          }
+        }
+
+        const updated = (await sbFetch(env, "cloud_parkour_videos?select=*&order=created_at.desc")) || [];
+        return json({ ok: true, synced, removed, videos: updated }, 200, request, env);
+      }
+
+      if (request.method === "POST" && path === "/api/parkour-library/upload-session") {
+        const authErr = requireStrictReviewAdmin(request, env);
+        if (authErr) return authErr;
+
+        const body = await request.json().catch(() => ({}));
+        const rawName = String(body.name || "").split(/[/\\]/).pop() || "";
+        const ext = getExt(rawName);
+        const size = Number(body.size || 0);
+        const mime = String(body.mime_type || "").startsWith("video/") ? body.mime_type : "video/mp4";
+        if (!rawName || !SUPPORTED_VIDEO_EXT.has(ext)) {
+          return json(
+            { error: "Unsupported video type. Allowed: .mp4, .mov, .mkv, .webm, .avi." },
+            400,
+            request,
+            env
+          );
+        }
+        if (!Number.isFinite(size) || size <= 0) {
+          return json({ error: "Selected video file is empty." }, 400, request, env);
+        }
+
+        const token = await getDriveAccessToken(env);
+        const folderId = await ensureDriveFolder(token);
+        const existingDrive = await listDriveVideos(token, folderId);
+        const dup = existingDrive.find(
+          (item) => String(item.name || "") === rawName && Number(item.size || 0) === size
+        );
+        if (dup) {
+          const row = await driveItemToRow(dup, true);
+          await sbFetch(env, "cloud_parkour_videos?on_conflict=drive_file_id", {
+            method: "POST",
+            headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+            body: JSON.stringify(row),
+          });
+          return json({ duplicate: true, existing: row, folder_name: DRIVE_FOLDER_NAME }, 200, request, env);
+        }
+
+        const origin = (request.headers.get("Origin") || "https://lapemint.pages.dev").replace(/\/+$/, "");
+        const initRes = await fetch(
+          `${DRIVE_UPLOAD_API}/files?uploadType=resumable&fields=${encodeURIComponent("id,name,size,mimeType,createdTime,webViewLink")}`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Content-Type": "application/json; charset=UTF-8",
+              "X-Upload-Content-Type": mime,
+              "X-Upload-Content-Length": String(size),
+              Origin: origin,
+            },
+            body: JSON.stringify({ name: rawName, mimeType: mime, parents: [folderId] }),
+          }
+        );
+        if (!initRes.ok) {
+          const txt = await initRes.text();
+          return json(
+            { error: `Google Drive upload session HTTP ${initRes.status}: ${txt.slice(0, 200)}` },
+            initRes.status,
+            request,
+            env
+          );
+        }
+        const location = initRes.headers.get("Location") || "";
+        if (!location) {
+          return json({ error: "Google Drive did not return a resumable upload session URL." }, 502, request, env);
+        }
+        validateDriveUploadUrl(location);
+        return json({ duplicate: false, upload_url: location, folder_name: DRIVE_FOLDER_NAME }, 200, request, env);
+      }
+
+      if (request.method === "POST" && path === "/api/parkour-library/upload-status") {
+        const authErr = requireStrictReviewAdmin(request, env);
+        if (authErr) return authErr;
+
+        const body = await request.json().catch(() => ({}));
+        const uploadUrl = validateDriveUploadUrl(String(body.upload_url || ""));
+        const totalSize = Number(body.size || 0);
+        if (!Number.isFinite(totalSize) || totalSize <= 0) {
+          return json({ error: "Invalid video size." }, 400, request, env);
+        }
+        const res = await fetch(uploadUrl, {
+          method: "PUT",
+          headers: {
+            "Content-Range": `bytes */${totalSize}`,
+            "Content-Length": "0",
+          },
+        });
+        if (res.status === 200 || res.status === 201) {
+          const done = await res.json().catch(() => ({}));
+          return json({ status: res.status, offset: totalSize, file_id: done.id || "" }, 200, request, env);
+        }
+        if (res.status === 308) {
+          const rng = res.headers.get("Range") || "";
+          const m = rng.match(/bytes=0-(\d+)/i);
+          return json({ status: 308, offset: m ? Number(m[1]) + 1 : 0 }, 200, request, env);
+        }
+        if (res.status === 404 || res.status === 410) {
+          return json({ error: "Google Drive upload session expired. Restart the upload." }, 410, request, env);
+        }
+        return json({ error: `Unexpected Google Drive upload status HTTP ${res.status}.` }, 502, request, env);
+      }
+
+      if (request.method === "POST" && path === "/api/parkour-library/upload-complete") {
+        const authErr = requireStrictReviewAdmin(request, env);
+        if (authErr) return authErr;
+
+        const body = await request.json().catch(() => ({}));
+        const fileId = String(body.file_id || "").trim();
+        if (!VALID_DRIVE_ID.test(fileId)) {
+          return json({ error: "Invalid Google Drive file ID." }, 400, request, env);
+        }
+        const token = await getDriveAccessToken(env);
+        const folderId = await ensureDriveFolder(token);
+        const fields = "id,name,size,mimeType,createdTime,modifiedTime,md5Checksum,webViewLink,thumbnailLink,parents,videoMediaMetadata";
+        const metaRes = await fetch(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=${encodeURIComponent(fields)}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!metaRes.ok) {
+          return json({ error: `Could not verify uploaded Drive file (HTTP ${metaRes.status}).` }, 400, request, env);
+        }
+        const item = await metaRes.json();
+        if (!String(item.mimeType || "").startsWith("video/")) {
+          return json({ error: "Uploaded Google Drive file is not a video." }, 400, request, env);
+        }
+        if (!Array.isArray(item.parents) || !item.parents.includes(folderId)) {
+          return json({ error: `Uploaded file is not inside ${DRIVE_FOLDER_NAME}.` }, 400, request, env);
+        }
+        const row = await driveItemToRow(item, true);
+        const saved = await sbFetch(env, "cloud_parkour_videos?on_conflict=drive_file_id", {
+          method: "POST",
+          headers: { Prefer: "resolution=merge-duplicates,return=representation" },
+          body: JSON.stringify(row),
+        });
+        return json({ ok: true, video: saved?.[0] || row }, 201, request, env);
+      }
+
+      const parkourPreviewMatch = path.match(/^\/api\/parkour-library\/([^/]+)\/preview$/);
+      if (request.method === "GET" && parkourPreviewMatch) {
+        const authErr = requireStrictReviewAdmin(request, env, true);
+        if (authErr) return authErr;
+
+        const id = decodeURIComponent(parkourPreviewMatch[1]);
+        const rows = await sbFetch(env, `cloud_parkour_videos?id=eq.${encodeURIComponent(id)}&limit=1`);
+        const video = rows?.[0];
+        if (!video) return json({ error: "Parkour video not found." }, 404, request, env);
+
+        const token = await getDriveAccessToken(env);
+        const rangeHeader = request.headers.get("Range");
+        const upstreamHeaders = { Authorization: `Bearer ${token}` };
+        if (rangeHeader) upstreamHeaders.Range = rangeHeader;
+        const driveRes = await fetch(
+          `${DRIVE_API}/files/${encodeURIComponent(video.drive_file_id)}?alt=media`,
+          { headers: upstreamHeaders }
+        );
+        if (!driveRes.ok && driveRes.status !== 206) {
+          return json({ error: `Google Drive stream HTTP ${driveRes.status}` }, driveRes.status, request, env);
+        }
+        const outHeaders = new Headers();
+        outHeaders.set("Content-Type", driveRes.headers.get("Content-Type") || video.mime_type || "video/mp4");
+        outHeaders.set("Accept-Ranges", "bytes");
+        for (const h of ["Content-Length", "Content-Range"]) {
+          const v = driveRes.headers.get(h);
+          if (v) outHeaders.set(h, v);
+        }
+        for (const [k, v] of Object.entries(corsHeaders(request, env))) {
+          outHeaders.set(k, v);
+        }
+        return new Response(driveRes.body, { status: driveRes.status, headers: outHeaders });
+      }
+
+      const parkourItemMatch = path.match(/^\/api\/parkour-library\/([^/]+)$/);
+      if (request.method === "PATCH" && parkourItemMatch) {
+        const authErr = requireStrictReviewAdmin(request, env);
+        if (authErr) return authErr;
+
+        const id = decodeURIComponent(parkourItemMatch[1]);
+        const rows = await sbFetch(env, `cloud_parkour_videos?id=eq.${encodeURIComponent(id)}&limit=1`);
+        const video = rows?.[0];
+        if (!video) return json({ error: "Parkour video not found." }, 404, request, env);
+
+        const body = await request.json().catch(() => ({}));
+        const patch = { updated_at: new Date().toISOString() };
+        if (typeof body.title === "string" && body.title.trim()) {
+          const cleanTitle = body.title.trim().split(/[/\\]/).pop().slice(0, 160);
+          if (driveConfigured(env)) {
+            const token = await getDriveAccessToken(env);
+            const renRes = await fetch(`${DRIVE_API}/files/${encodeURIComponent(video.drive_file_id)}`, {
+              method: "PATCH",
+              headers: {
+                Authorization: `Bearer ${token}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ name: cleanTitle }),
+            });
+            if (!renRes.ok) {
+              return json({ error: `Google Drive rename failed (HTTP ${renRes.status}).` }, renRes.status, request, env);
+            }
+          }
+          patch.title = cleanTitle;
+        }
+        if (typeof body.is_active === "boolean") {
+          patch.is_active = body.is_active;
+        }
+        const updated = await sbFetch(env, `cloud_parkour_videos?id=eq.${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          headers: { Prefer: "return=representation" },
+          body: JSON.stringify(patch),
+        });
+        return json({ ok: true, video: updated?.[0] || { ...video, ...patch } }, 200, request, env);
+      }
+
+      if (request.method === "DELETE" && parkourItemMatch) {
+        const authErr = requireStrictReviewAdmin(request, env);
+        if (authErr) return authErr;
+
+        const id = decodeURIComponent(parkourItemMatch[1]);
+        const rows = await sbFetch(env, `cloud_parkour_videos?id=eq.${encodeURIComponent(id)}&limit=1`);
+        const video = rows?.[0];
+        if (!video) return json({ error: "Parkour video not found." }, 404, request, env);
+
+        let driveDeleted = false;
+        if (driveConfigured(env)) {
+          const token = await getDriveAccessToken(env);
+          const delRes = await fetch(`${DRIVE_API}/files/${encodeURIComponent(video.drive_file_id)}`, {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (delRes.ok || delRes.status === 404) {
+            driveDeleted = true;
+          } else {
+            return json({ error: `Google Drive delete failed (HTTP ${delRes.status}).` }, delRes.status, request, env);
+          }
+        }
+        await sbFetch(env, `cloud_parkour_videos?id=eq.${encodeURIComponent(id)}`, { method: "DELETE" });
+        return json({ ok: true, deleted_id: id, drive_deleted: driveDeleted }, 200, request, env);
       }
 
       // ──────────────────────────────────────────────────────────────────

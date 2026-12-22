@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CalendarClock, Film, Images, KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
+import { CalendarClock, Film, HardDrive, Images, KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
 import { api, getAdminToken, setAdminToken } from './api';
 import { CloudImagePackLibrary } from './components/CloudImagePackLibrary';
 import { GeminiKeySettings } from './components/GeminiKeySettings';
+import { ParkourLibraryView } from './components/ParkourLibraryView';
 import { VideoReviewView } from './components/VideoReviewView';
 
-type CloudTab = 'review' | 'schedule' | 'images' | 'ai';
+type CloudTab = 'review' | 'schedule' | 'images' | 'parkour' | 'ai';
 
 type Schedule = {
   enabled: boolean;
@@ -189,6 +190,7 @@ export const CloudDashboard: React.FC = () => {
                 { id: 'review', label: 'VIDEO REVIEW', icon: <Film className="h-3.5 w-3.5" /> },
                 { id: 'schedule', label: 'Schedule & Jobs', icon: <CalendarClock className="h-3.5 w-3.5" /> },
                 { id: 'images', label: 'Image Pack Library', icon: <Images className="h-3.5 w-3.5" /> },
+                { id: 'parkour', label: 'Parkour Library', icon: <HardDrive className="h-3.5 w-3.5" /> },
                 { id: 'ai', label: 'AI / Gemini Key', icon: <KeyRound className="h-3.5 w-3.5" /> },
               ] as const
             ).map((t) => (
@@ -236,6 +238,8 @@ export const CloudDashboard: React.FC = () => {
         {tab === 'review' && <VideoReviewView />}
 
         {tab === 'images' && <CloudImagePackLibrary />}
+
+        {tab === 'parkour' && <ParkourLibraryView />}
 
         {tab === 'ai' && <GeminiKeySettings />}
 

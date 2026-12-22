@@ -3,7 +3,14 @@ const ADMIN_TOKEN_KEY = 'lapemint_admin_token';
 
 export function getAdminToken(): string {
   try {
-    return sessionStorage.getItem(ADMIN_TOKEN_KEY) || '';
+    const s = sessionStorage.getItem(ADMIN_TOKEN_KEY) || '';
+    if (s) return s;
+    const l = localStorage.getItem(ADMIN_TOKEN_KEY) || '';
+    if (l) {
+      sessionStorage.setItem(ADMIN_TOKEN_KEY, l);
+      return l;
+    }
+    return '';
   } catch {
     return '';
   }
@@ -12,8 +19,13 @@ export function getAdminToken(): string {
 export function setAdminToken(token: string): void {
   try {
     const clean = token.trim();
-    if (clean) sessionStorage.setItem(ADMIN_TOKEN_KEY, clean);
-    else sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+    if (clean) {
+      sessionStorage.setItem(ADMIN_TOKEN_KEY, clean);
+      localStorage.setItem(ADMIN_TOKEN_KEY, clean);
+    } else {
+      sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+      localStorage.removeItem(ADMIN_TOKEN_KEY);
+    }
   } catch {
     // ignore storage errors
   }
@@ -342,17 +354,41 @@ export const api = {
     }),
   deleteCloudImagePack: (packId: string) =>
     req<any>(`/api/cloud-image-packs/${encodeURIComponent(packId)}`, { method: 'DELETE' }),
-  uploadCloudImageFile: async (packId: string, file: File) => {
-    const fd = new FormData();
-    fd.append('file', file);
-    const res = await fetch(`${BASE}/api/cloud-image-packs/${encodeURIComponent(packId)}/upload`, {
-      method: 'POST',
-      body: fd,
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.error || `Upload failed (${res.status})`);
-    return body;
-  },
+  uploadCloudImageFile: (
+    packId: string,
+    file: File,
+    onProgress?: (pct: number) => void
+  ): Promise<any> =>
+    new Promise((resolve, reject) => {
+      const fd = new FormData();
+      fd.append('file', file);
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `${BASE}/api/cloud-image-packs/${encodeURIComponent(packId)}/upload`);
+      const token = getAdminToken();
+      if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && onProgress) {
+          onProgress(Math.round((ev.loaded / ev.total) * 100));
+        }
+      };
+      xhr.onload = () => {
+        let body: any = {};
+        try {
+          body = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+        } catch {
+          body = {};
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(body);
+        } else {
+          const err = new Error(body.error || `Upload failed (HTTP ${xhr.status})`) as Error & { status?: number };
+          err.status = xhr.status;
+          reject(err);
+        }
+      };
+      xhr.onerror = () => reject(new Error('Network error during image upload.'));
+      xhr.send(fd);
+    }),
   deleteCloudImageAsset: (packId: string, imageId: string) =>
     req<any>(
       `/api/cloud-image-packs/${encodeURIComponent(packId)}/images/${encodeURIComponent(imageId)}`,
@@ -360,6 +396,66 @@ export const api = {
     ),
   cloudImagePreviewUrl: (storageKey: string) =>
     `${BASE}/api/cloud-image-packs/file?key=${encodeURIComponent(storageKey)}`,
+
+  // Protected Google Drive Parkour Background Library (direct resumable browser -> Drive uploads)
+  getParkourLibrary: () =>
+    req<{
+      ok: boolean;
+      tables_ready: boolean;
+      drive_configured: boolean;
+      drive_folder_name: string;
+      drive_error?: string;
+      videos: any[];
+      rotation_state: {
+        cycle_number: number;
+        remaining_in_cycle: number;
+        used_count: number;
+        last_gameplay_id: string;
+        queue_ids: string[];
+        used_ids: string[];
+      } | null;
+    }>('/api/parkour-library'),
+  syncParkourLibrary: () =>
+    req<{ ok: boolean; synced: number; removed: number; videos: any[] }>('/api/parkour-library/sync', {
+      method: 'POST',
+    }),
+  createParkourUploadSession: (payload: { name: string; size: number; mime_type: string }) =>
+    req<{ duplicate: boolean; upload_url?: string; existing?: any; folder_name?: string }>(
+      '/api/parkour-library/upload-session',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
+  getParkourUploadStatus: (upload_url: string, size: number) =>
+    req<{ status: number; offset: number; file_id?: string }>('/api/parkour-library/upload-status', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ upload_url, size }),
+    }),
+  completeParkourUpload: (file_id: string) =>
+    req<{ ok: boolean; video: any }>('/api/parkour-library/upload-complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ file_id }),
+    }),
+  updateParkourVideo: (id: string, payload: { title?: string; is_active?: boolean }) =>
+    req<{ ok: boolean; video: any }>(`/api/parkour-library/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  deleteParkourVideo: (id: string) =>
+    req<{ ok: boolean; deleted_id: string; drive_deleted?: boolean }>(
+      `/api/parkour-library/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+  parkourPreviewUrl: (id: string) => {
+    const token = getAdminToken();
+    const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+    return `${BASE}/api/parkour-library/${encodeURIComponent(id)}/preview${qs}`;
+  },
 
   // Protected Video Review & Approval Workflow
   getHealth: () =>

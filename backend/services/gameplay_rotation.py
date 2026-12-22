@@ -224,11 +224,16 @@ def verify_video_file(video_path: Path) -> tuple[bool, float, str]:
 
 
 def list_candidate_gameplay_assets(include_google_drive: bool = False) -> list[dict[str, Any]]:
-    """Return ALL uploaded gameplay videos (ignoring legacy single-active lock & remapping stale paths)."""
+    """Return ALL active gameplay videos (strictly excludes deactivated/inactive clips, remaps stale paths)."""
     from backend.services.media_verifier import resolve_local_media_path
 
     with get_conn() as conn:
-        rows = [dict(r) for r in conn.execute("SELECT * FROM gameplay_assets ORDER BY created_at ASC").fetchall()]
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM gameplay_assets WHERE COALESCE(is_active, 1) = 1 ORDER BY created_at ASC"
+            ).fetchall()
+        ]
     out = []
     for r in rows:
         src = str(r.get("source_type") or "")

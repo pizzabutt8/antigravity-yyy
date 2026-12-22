@@ -201,6 +201,7 @@ async def compose_parkour_short(
     gp_path: Path | None = None
     gp_dur = 0.0
     gameplay_id = ""
+    gameplay_drive_file_id = ""
     gameplay_title = ""
     rotation_meta: dict[str, Any] = {}
     cleanup_temp_gp = False
@@ -235,12 +236,18 @@ async def compose_parkour_short(
                 gp_path = cand
                 gp_dur = probed_dur or float(gp.get("duration_sec") or 0.0)
                 gameplay_id = gp["id"]
+                gameplay_drive_file_id = str(gp.get("drive_file_id") or "")
                 gameplay_title = str(gp.get("title") or cand.name)
                 break
             print(f"[Mika] Skipping invalid/corrupt gameplay {gp['id']} ({v_err})", flush=True)
             log_activity(worker_name, f"Skipped invalid gameplay '{gp.get('title') or gp['id']}' ({v_err})", level="warn")
 
     if gp_path is None:
+        if os.getenv("GITHUB_ACTIONS") == "true":
+            raise RuntimeError(
+                "No valid active parkour background video is available (Google Drive / Supabase). "
+                "Upload and activate at least one gameplay video in PARKOUR BACKGROUND LIBRARY."
+            )
         gp_path = await asyncio.to_thread(_ensure_demo_parkour_fallback)
         gp_dur = 6.0
         gameplay_id = "starter_demo"
@@ -478,5 +485,7 @@ async def compose_parkour_short(
         "video_path": str(out_mp4),
         "thumb_path": str(out_thumb) if out_thumb.exists() else "",
         "gameplay_id": gameplay_id,
+        "gameplay_drive_file_id": gameplay_drive_file_id,
+        "gameplay_title": gameplay_title,
         "duration_sec": total_duration,
     }

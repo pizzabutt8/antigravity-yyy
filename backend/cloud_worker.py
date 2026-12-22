@@ -183,12 +183,18 @@ async def _execute_daily_short_job(job: dict[str, Any], worker_id: str) -> dict[
     job_id = job["id"]
     update_job(job_id, status="processing", auto_publish=False)
 
-    # Ensure media assets (including newly uploaded Supabase cloud image packs) are restored locally
+    # Ensure media assets (including newly uploaded Supabase cloud image packs & Drive videos) are restored locally
     await asyncio.to_thread(restore_media_files_sync)
     from backend.services.media_verifier import repair_stale_media_paths_in_sqlite
     await asyncio.to_thread(repair_stale_media_paths_in_sqlite)
     from backend.services.cloud_image_packs import sync_cloud_image_packs_to_sqlite
     await asyncio.to_thread(sync_cloud_image_packs_to_sqlite)
+    try:
+        from backend.services.google_drive import sync_drive_videos_with_supabase
+        drive_sync = await asyncio.to_thread(sync_drive_videos_with_supabase)
+        print(f"[cloud_worker] Drive sync: {json.dumps(drive_sync)}", flush=True)
+    except Exception as exc:
+        print(f"[cloud_worker] Drive sync error: {exc}", flush=True)
 
     category = str(job.get("category") or "Minecraft Mysteries")
     avoid_topics = list(job.get("previous_topics") or [])
@@ -234,11 +240,22 @@ async def _execute_daily_short_job(job: dict[str, Any], worker_id: str) -> dict[
     description = str(script_obj.get("description_hindi") or f"{title}\n\n#shorts #hindishorts").strip()[:4900]
     tags = script_obj.get("tags") or ["shorts", "hindi", "minecraft"]
     duration_sec = float(proj.get("duration_sec") or 0.0)
+    gp_id = str(proj.get("gameplay_id") or "")
+    gp_drive_id = ""
+    gp_title = ""
+    if gp_id:
+        with get_conn() as conn:
+            gp_row = conn.execute(
+                "SELECT title, drive_file_id FROM gameplay_assets WHERE id = ?", (gp_id,)
+            ).fetchone()
+        if gp_row:
+            gp_title = str(gp_row["title"] or "")
+            gp_drive_id = str(gp_row["drive_file_id"] or "")
     now = utc_now()
 
     log_activity(
         "System",
-        f"Cloud worker {worker_id} rendered Short '{title}' ({duration_sec:.1f}s) -> queued for mandatory VIDEO REVIEW",
+        f"Cloud worker {worker_id} rendered Short '{title}' ({duration_sec:.1f}s, bg={gp_title or gp_id}) -> queued for mandatory VIDEO REVIEW",
         project_id=project_id,
     )
     return {
@@ -251,11 +268,14 @@ async def _execute_daily_short_job(job: dict[str, Any], worker_id: str) -> dict[
         "video_storage_key": storage_key,
         "review_video_storage_key": storage_key,
         "thumbnail_storage_key": thumb_key,
+        "gameplay_id": gp_id,
+        "gameplay_drive_file_id": gp_drive_id,
+        "gameplay_title": gp_title,
         "generated_at": now,
         "auto_publish": False,
         "youtube_video_id": "",
         "youtube_url": "",
-        "message": f"Rendered Short ready for review (project={project_id}, storage={storage_key}).",
+        "message": f"Rendered Short ready for review (project={project_id}, bg={gp_drive_id or gp_id}, storage={storage_key}).",
     }
 
 
@@ -303,9 +323,16 @@ async def process_due_jobs(
 
     if dry_run:
         await asyncio.to_thread(restore_media_files_sync)
+        from backend.services.media_verifier import repair_stale_media_paths_in_sqlite
+        summary["path_repair"] = await asyncio.to_thread(repair_stale_media_paths_in_sqlite)
         from backend.services.cloud_image_packs import sync_cloud_image_packs_to_sqlite
         pack_sync = await asyncio.to_thread(sync_cloud_image_packs_to_sqlite)
         summary["image_pack_sync"] = pack_sync
+        try:
+            from backend.services.google_drive import sync_drive_videos_with_supabase
+            summary["google_drive_sync"] = await asyncio.to_thread(sync_drive_videos_with_supabase)
+        except Exception as exc:
+            summary["google_drive_sync"] = {"ok": False, "error": str(exc)}
         with get_conn() as conn:
             total_assets = conn.execute("SELECT COUNT(*) FROM image_assets").fetchone()[0]
             cloud_assets = conn.execute(
@@ -370,6 +397,9 @@ async def process_due_jobs(
                     "video_storage_key": out.get("video_storage_key", ""),
                     "review_video_storage_key": out.get("review_video_storage_key", ""),
                     "thumbnail_storage_key": out.get("thumbnail_storage_key", ""),
+                    "gameplay_id": out.get("gameplay_id", ""),
+                    "gameplay_drive_file_id": out.get("gameplay_drive_file_id", ""),
+                    "gameplay_title": out.get("gameplay_title", ""),
                     "generated_at": out.get("generated_at", now),
                     "auto_publish": False,
                 })

@@ -156,9 +156,8 @@ def _metadata_to_asset(item: dict[str, Any]) -> dict[str, Any]:
     width = int(video_meta.get("width") or 0)
     height = int(video_meta.get("height") or 0)
     with get_conn() as conn:
-        inactive_count = conn.execute(
-            "SELECT COUNT(*) FROM gameplay_assets WHERE is_active=0"
-        ).fetchone()[0]
+        existing_row = conn.execute("SELECT is_active FROM gameplay_assets WHERE id=?", (gameplay_id,)).fetchone()
+        default_active = int(existing_row["is_active"]) if existing_row is not None else 1
         conn.execute(
             """
             INSERT INTO gameplay_assets
@@ -187,7 +186,7 @@ def _metadata_to_asset(item: dict[str, Any]) -> dict[str, Any]:
                 duration,
                 width,
                 height,
-                0 if inactive_count else 1,
+                default_active,
                 created_at,
             ),
         )
@@ -210,6 +209,115 @@ def list_drive_gameplay_assets() -> list[dict[str, Any]]:
         if stale:
             conn.executemany("DELETE FROM gameplay_assets WHERE id=?", [(item_id,) for item_id in stale])
     return [_metadata_to_asset(item) for item in items]
+
+
+def sync_drive_videos_with_supabase() -> dict[str, Any]:
+    """Sync Google Drive `Lapemint_Background_Library` <-> Supabase `cloud_parkour_videos` <-> SQLite.
+
+    Preserves `is_active` flags managed in the dashboard and mirrors Drive additions/renames/deletions.
+    """
+    sb_url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+    sb_key = os.getenv("SUPABASE_SECRET_KEY", "").strip()
+    sb_headers = {"apikey": sb_key, "Authorization": f"Bearer {sb_key}", "Content-Type": "application/json"}
+
+    # 1. Read existing Supabase dashboard flags (is_active) if table exists
+    sb_existing: dict[str, dict[str, Any]] = {}
+    sb_table_ok = False
+    if sb_url and sb_key:
+        try:
+            r = httpx.get(
+                f"{sb_url}/rest/v1/cloud_parkour_videos?select=id,drive_file_id,title,is_active",
+                headers=sb_headers,
+                timeout=15.0,
+            )
+            if r.status_code == 200 and isinstance(r.json(), list):
+                sb_table_ok = True
+                for row in r.json():
+                    sb_existing[str(row["drive_file_id"])] = row
+        except Exception as exc:
+            print(f"[google_drive] Supabase parkour read note: {exc}", flush=True)
+
+    # 2. Fetch live files from Google Drive folder `Lapemint_Background_Library`
+    try:
+        items = _video_files()
+    except Exception as exc:
+        print(f"[google_drive] Drive sync failed: {exc}", flush=True)
+        return {"ok": False, "error": str(exc), "count": 0, "active_count": 0}
+
+    live_ids = {str(it["id"]) for it in items}
+    active_count = 0
+    synced = 0
+    removed = 0
+
+    for item in items:
+        fid = str(item["id"])
+        sb_prev = sb_existing.get(fid)
+        asset = _metadata_to_asset(item)
+        # Dashboard flag in Supabase takes precedence if table exists
+        is_active = bool(sb_prev.get("is_active", True)) if sb_prev is not None else bool(asset.get("is_active", 1))
+        if is_active:
+            active_count += 1
+        with get_conn() as conn:
+            conn.execute("UPDATE gameplay_assets SET is_active = ? WHERE id = ?", (1 if is_active else 0, asset["id"]))
+
+        if sb_table_ok:
+            payload = {
+                "id": asset["id"],
+                "drive_file_id": fid,
+                "title": asset["title"],
+                "mime_type": str(item.get("mimeType") or "video/mp4"),
+                "file_size_bytes": int(asset.get("file_size_bytes") or 0),
+                "duration_sec": float(asset.get("duration_sec") or 0.0),
+                "width": int(asset.get("width") or 0),
+                "height": int(asset.get("height") or 0),
+                "drive_md5_checksum": str(asset.get("drive_md5_checksum") or ""),
+                "drive_modified_time": str(asset.get("drive_modified_time") or ""),
+                "drive_web_view_link": str(asset.get("drive_web_view_link") or ""),
+                "thumbnail_url": str(item.get("thumbnailLink") or ""),
+                "is_active": is_active,
+                "upload_status": "ready",
+                "created_at": str(asset.get("created_at") or utc_now()),
+                "updated_at": utc_now(),
+            }
+            try:
+                httpx.post(
+                    f"{sb_url}/rest/v1/cloud_parkour_videos?on_conflict=drive_file_id",
+                    headers={**sb_headers, "Prefer": "resolution=merge-duplicates,return=minimal"},
+                    json=payload,
+                    timeout=15.0,
+                )
+            except Exception as exc:
+                print(f"[google_drive] Supabase upsert failed for {fid}: {exc}", flush=True)
+        synced += 1
+
+    # 3. Clean stale deleted Drive files from SQLite & Supabase
+    with get_conn() as conn:
+        stale_local = [
+            row["id"]
+            for row in conn.execute("SELECT id, drive_file_id FROM gameplay_assets WHERE source_type='google_drive'").fetchall()
+            if row["drive_file_id"] not in live_ids
+        ]
+        if stale_local:
+            conn.executemany("DELETE FROM gameplay_assets WHERE id=?", [(x,) for x in stale_local])
+            removed += len(stale_local)
+    if sb_table_ok:
+        for fid, prev in sb_existing.items():
+            if fid not in live_ids:
+                try:
+                    httpx.delete(
+                        f"{sb_url}/rest/v1/cloud_parkour_videos?id=eq.{prev['id']}",
+                        headers=sb_headers,
+                        timeout=15.0,
+                    )
+                except Exception:
+                    pass
+
+    print(
+        f"[google_drive] Synced '{DRIVE_FOLDER_NAME}': {synced} Drive video(s), "
+        f"{active_count} active, {removed} stale removed (supabase_table={sb_table_ok}).",
+        flush=True,
+    )
+    return {"ok": True, "count": synced, "active_count": active_count, "removed": removed, "supabase_table": sb_table_ok}
 
 
 def _cleanup_stale_drive_cache() -> None:

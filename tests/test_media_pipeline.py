@@ -117,8 +117,9 @@ class MediaPipelineTests(unittest.TestCase):
 
     def test_gameplay_rotation_no_repeats_and_new_cycle(self) -> None:
         self._insert_gameplay("gp_1", "Parkour Emerald", str(self.root / "e.mp4"), is_active=1)
-        self._insert_gameplay("gp_2", "Parkour Crimson", str(self.root / "c.mp4"), is_active=0)
-        self._insert_gameplay("gp_3", "Parkour Cobalt", str(self.root / "b.mp4"), is_active=0)
+        self._insert_gameplay("gp_2", "Parkour Crimson", str(self.root / "c.mp4"), is_active=1)
+        self._insert_gameplay("gp_3", "Parkour Cobalt", str(self.root / "b.mp4"), is_active=1)
+        self._insert_gameplay("gp_off", "Deactivated Clip", str(self.root / "off.mp4"), is_active=0)
 
         cycle1 = []
         for _ in range(3):
@@ -127,14 +128,16 @@ class MediaPipelineTests(unittest.TestCase):
             self.assertEqual(meta["cycle_number"], 1)
             cycle1.append(asset["id"])
 
-        # All 3 unique clips must be selected before repeating (even those with is_active=0)
+        # All 3 active clips must be selected before repeating; deactivated clip MUST be excluded!
         self.assertEqual(set(cycle1), {"gp_1", "gp_2", "gp_3"})
+        self.assertNotIn("gp_off", cycle1)
 
         # Next selection starts cycle 2 and must NOT immediately repeat last clip from cycle 1
         asset_c2, meta_c2 = select_next_gameplay_asset()
         self.assertIsNotNone(asset_c2)
         self.assertEqual(meta_c2["cycle_number"], 2)
         self.assertNotEqual(asset_c2["id"], cycle1[-1])
+        self.assertNotEqual(asset_c2["id"], "gp_off")
 
     def test_gameplay_rotation_single_clip_and_exclude(self) -> None:
         self._insert_gameplay("gp_only", "Only Clip", str(self.root / "only.mp4"), is_active=1)

@@ -110,6 +110,12 @@ const PendingReviewCard: React.FC<ReviewCardProps> = ({ job, defaultPrivacy, bus
             {job.replacement_count > 0 ? `Replacement #${job.replacement_count}/${job.max_replacements}` : 'Original'}
           </span>
         </div>
+        {(job.gameplay_title || job.gameplay_drive_file_id || job.gameplay_id) && (
+          <div className="mt-1.5 text-[10px] text-emerald-300/90 text-center max-w-[270px] truncate" title={job.gameplay_drive_file_id || job.gameplay_id}>
+            BG: {job.gameplay_title || job.gameplay_id}
+            {job.gameplay_drive_file_id ? ` (${job.gameplay_drive_file_id.slice(0, 8)}…)` : ''}
+          </div>
+        )}
       </div>
 
       <div className="lg:col-span-8 flex flex-col gap-3">
