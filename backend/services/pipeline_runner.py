@@ -110,6 +110,7 @@ async def run_production_stage(
     auto_publish: bool = False,
     publish_mode: str = "auto",
     strict_uploaded_only: bool = False,
+    background_source: str = "auto",
 ) -> None:
     """Take an approved project through Mika/Rio (Voice -> Match Images -> Edit Parkour) -> Omar -> Gallery/Publish."""
     wname = worker_name or _pick_free_worker()
@@ -227,6 +228,7 @@ async def run_production_stage(
                 matched_beats,
                 worker_name=wname,
                 on_progress=_on_edit,
+                background_source=background_source,
             )
             _update_project(
                 project_id,
@@ -319,6 +321,7 @@ async def run_full_autonomous_cycle(
     publish_mode: str = "auto",
     avoid_topics: list[str] | None = None,
     strict_uploaded_only: bool = False,
+    background_source: str = "auto",
 ) -> dict[str, Any]:
     """Run Nova -> Echo -> Max (auto-retrying whenever a script is rejected) -> Pixel -> Mika/Rio -> Vex -> Omar -> Gallery."""
     from backend.db import set_setting
@@ -471,6 +474,7 @@ async def run_full_autonomous_cycle(
                 auto_publish=auto_publish,
                 publish_mode=publish_mode,
                 strict_uploaded_only=strict_uploaded_only,
+                background_source=background_source,
             )
         )
         _RUNNING_TASKS[project_id] = task

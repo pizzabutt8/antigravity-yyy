@@ -215,10 +215,32 @@ def sync_drive_videos_with_supabase() -> dict[str, Any]:
     """Sync Google Drive `Lapemint_Background_Library` <-> Supabase `cloud_parkour_videos` <-> SQLite.
 
     Preserves `is_active` flags managed in the dashboard and mirrors Drive additions/renames/deletions.
+    Returns detailed sync metrics and records sync status on `gameplay_rotation_state`.
     """
     sb_url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
     sb_key = os.getenv("SUPABASE_SECRET_KEY", "").strip()
     sb_headers = {"apikey": sb_key, "Authorization": f"Bearer {sb_key}", "Content-Type": "application/json"}
+    synced_at = utc_now()
+    errors: list[str] = []
+    skipped_files: list[str] = []
+
+    def _record_sync_state(status: str, total: int, err: str = "") -> None:
+        if not (sb_url and sb_key):
+            return
+        try:
+            httpx.patch(
+                f"{sb_url}/rest/v1/gameplay_rotation_state?id=eq.default",
+                headers={**sb_headers, "Prefer": "return=minimal"},
+                json={
+                    "last_sync_at": synced_at,
+                    "last_sync_status": status,
+                    "last_sync_error": err[:300],
+                    "last_sync_total": int(total),
+                },
+                timeout=10.0,
+            )
+        except Exception:
+            pass
 
     # 1. Read existing Supabase dashboard flags (is_active) if table exists
     sb_existing: dict[str, dict[str, Any]] = {}
@@ -235,28 +257,54 @@ def sync_drive_videos_with_supabase() -> dict[str, Any]:
                 for row in r.json():
                     sb_existing[str(row["drive_file_id"])] = row
         except Exception as exc:
+            errors.append(f"supabase_read: {exc}")
             print(f"[google_drive] Supabase parkour read note: {exc}", flush=True)
 
-    # 2. Fetch live files from Google Drive folder `Lapemint_Background_Library`
+    # 2. Fetch live files from Google Drive folder `Lapemint_Background_Library` (handles full pagination)
     try:
         items = _video_files()
     except Exception as exc:
-        print(f"[google_drive] Drive sync failed: {exc}", flush=True)
-        return {"ok": False, "error": str(exc), "count": 0, "active_count": 0}
+        err_msg = str(exc)
+        print(f"[google_drive] Drive sync failed: {err_msg}", flush=True)
+        _record_sync_state("failed", 0, err_msg)
+        return {
+            "ok": False,
+            "folder_name": DRIVE_FOLDER_NAME,
+            "total_found": 0,
+            "valid_videos": 0,
+            "count": 0,
+            "active_count": 0,
+            "inactive_count": 0,
+            "skipped_files": skipped_files,
+            "removed": 0,
+            "errors": [err_msg],
+            "synced_at": synced_at,
+            "supabase_table": sb_table_ok,
+        }
 
-    live_ids = {str(it["id"]) for it in items}
+    total_found = len(items)
+    live_ids: set[str] = set()
     active_count = 0
+    inactive_count = 0
     synced = 0
     removed = 0
 
     for item in items:
-        fid = str(item["id"])
+        fid = str(item.get("id") or "").strip()
+        name = str(item.get("name") or "").strip()
+        size = int(item.get("size") or 0)
+        if not fid or size <= 0:
+            skipped_files.append(f"{name or fid} (empty_or_missing_size)")
+            continue
+        live_ids.add(fid)
         sb_prev = sb_existing.get(fid)
         asset = _metadata_to_asset(item)
         # Dashboard flag in Supabase takes precedence if table exists
         is_active = bool(sb_prev.get("is_active", True)) if sb_prev is not None else bool(asset.get("is_active", 1))
         if is_active:
             active_count += 1
+        else:
+            inactive_count += 1
         with get_conn() as conn:
             conn.execute("UPDATE gameplay_assets SET is_active = ? WHERE id = ?", (1 if is_active else 0, asset["id"]))
 
@@ -276,18 +324,23 @@ def sync_drive_videos_with_supabase() -> dict[str, Any]:
                 "thumbnail_url": str(item.get("thumbnailLink") or ""),
                 "is_active": is_active,
                 "upload_status": "ready",
-                "created_at": str(asset.get("created_at") or utc_now()),
-                "updated_at": utc_now(),
+                "created_at": str(asset.get("created_at") or synced_at),
+                "updated_at": synced_at,
             }
             try:
-                httpx.post(
+                ur = httpx.post(
                     f"{sb_url}/rest/v1/cloud_parkour_videos?on_conflict=drive_file_id",
                     headers={**sb_headers, "Prefer": "resolution=merge-duplicates,return=minimal"},
                     json=payload,
                     timeout=15.0,
                 )
+                if ur.is_error:
+                    errors.append(f"upsert_{fid}: HTTP {ur.status_code}")
+                    continue
             except Exception as exc:
+                errors.append(f"upsert_{fid}: {exc}")
                 print(f"[google_drive] Supabase upsert failed for {fid}: {exc}", flush=True)
+                continue
         synced += 1
 
     # 3. Clean stale deleted Drive files from SQLite & Supabase
@@ -312,12 +365,27 @@ def sync_drive_videos_with_supabase() -> dict[str, Any]:
                 except Exception:
                     pass
 
+    _record_sync_state("ok" if active_count > 0 else "empty", synced, "" if not errors else "; ".join(errors))
     print(
-        f"[google_drive] Synced '{DRIVE_FOLDER_NAME}': {synced} Drive video(s), "
-        f"{active_count} active, {removed} stale removed (supabase_table={sb_table_ok}).",
+        f"[google_drive] Synced '{DRIVE_FOLDER_NAME}': total={total_found}, valid={synced}, "
+        f"active={active_count}, inactive={inactive_count}, skipped={len(skipped_files)}, "
+        f"removed={removed}, errors={len(errors)} (supabase_table={sb_table_ok}).",
         flush=True,
     )
-    return {"ok": True, "count": synced, "active_count": active_count, "removed": removed, "supabase_table": sb_table_ok}
+    return {
+        "ok": True,
+        "folder_name": DRIVE_FOLDER_NAME,
+        "total_found": total_found,
+        "valid_videos": synced,
+        "count": synced,
+        "active_count": active_count,
+        "inactive_count": inactive_count,
+        "skipped_files": skipped_files,
+        "removed": removed,
+        "errors": errors,
+        "synced_at": synced_at,
+        "supabase_table": sb_table_ok,
+    }
 
 
 def _cleanup_stale_drive_cache() -> None:
@@ -456,46 +524,98 @@ def delete_gameplay_asset(gameplay_id: str) -> None:
             cached.unlink(missing_ok=True)
 
 
-def download_gameplay_video(asset: dict[str, Any]) -> Path:
-    file_id = _validate_file_id(asset["drive_file_id"])
+def download_gameplay_video_verified(
+    asset: dict[str, Any],
+    *,
+    run_id: str = "",
+    max_retries: int = 2,
+) -> dict[str, Any]:
+    """Download a Google Drive gameplay video into a UNIQUE temp file, verify size & FFprobe playback.
+
+    - Streams in 8 MB chunks (safe for 600 MB-1.2 GB+ files without buffering in RAM).
+    - Never reuses a stale local file by filename.
+    - Retries transient errors / refreshes expired OAuth token on HTTP 401.
+    - Deletes broken temp files immediately on failure.
+    """
+    import time
+    import uuid
+    from backend.services.gameplay_rotation import verify_video_file
+
+    file_id = _validate_file_id(str(asset.get("drive_file_id") or ""))
     expected_size = int(asset.get("file_size_bytes") or 0)
-    suffix = Path(asset.get("title") or "background.mp4").suffix.lower()
+    title = str(asset.get("title") or "background.mp4")
+    suffix = Path(title).suffix.lower()
     if suffix not in SUPPORTED_VIDEO_EXTS:
         suffix = ".mp4"
-    cache_dir = TEMP_DIR / "drive-cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    _cleanup_stale_drive_cache()
-    file_prefix = hashlib.sha256(file_id.encode("utf-8")).hexdigest()[:24]
-    revision_source = asset.get("drive_md5_checksum") or asset.get("drive_modified_time") or str(expected_size)
-    revision = hashlib.sha256(str(revision_source).encode("utf-8")).hexdigest()[:8]
-    destination = cache_dir / f"{file_prefix}_{revision}{suffix}"
-    with _DOWNLOAD_LOCKS_GUARD:
-        lock = _DOWNLOAD_LOCKS.setdefault(file_id, threading.Lock())
-    with lock:
-        if destination.exists() and (not expected_size or destination.stat().st_size == expected_size):
-            os.utime(destination, None)
-            return destination
-        partial = destination.with_suffix(destination.suffix + ".part")
+
+    dl_dir = TEMP_DIR / "drive-downloads"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    tag = re.sub(r"[^a-zA-Z0-9_-]", "", run_id)[:20] or "run"
+    dest = dl_dir / f"{tag}_{file_id[:12]}_{uuid.uuid4().hex[:8]}{suffix}"
+    partial = dest.with_suffix(dest.suffix + ".part")
+    last_err = ""
+
+    for attempt in range(1, max(1, max_retries) + 1):
         try:
-            with httpx.Client(timeout=httpx.Timeout(600.0, connect=10.0)) as client:
+            with httpx.Client(timeout=httpx.Timeout(600.0, connect=15.0)) as client:
                 with client.stream(
                     "GET",
                     f"{DRIVE_API}/files/{file_id}",
-                    params={"alt": "media"},
+                    params={"alt": "media", "acknowledgeAbuse": "true"},
                     headers=_headers(),
                 ) as response:
+                    if response.status_code == 401 and attempt < max_retries:
+                        # Force OAuth refresh on next attempt
+                        last_err = "HTTP 401 (expired OAuth token)"
+                        raise RuntimeError(last_err)
                     _raise_drive_error(response)
                     with partial.open("wb") as target:
                         for chunk in response.iter_bytes(8 * 1024 * 1024):
-                            target.write(chunk)
-            actual_size = partial.stat().st_size
-            if actual_size <= 0 or (expected_size and actual_size != expected_size):
-                raise RuntimeError("Downloaded gameplay video size did not match Google Drive metadata.")
-            partial.replace(destination)
-        except Exception:
+                            if chunk:
+                                target.write(chunk)
+
+            actual_size = partial.stat().st_size if partial.exists() else 0
+            if actual_size <= 0:
+                raise RuntimeError("Downloaded Drive video is empty (0 bytes).")
+            if expected_size > 0 and actual_size != expected_size:
+                raise RuntimeError(
+                    f"Downloaded size mismatch for '{title}': got {actual_size} bytes, expected {expected_size} bytes."
+                )
+            partial.replace(dest)
+
+            ok_v, probed_dur, v_err = verify_video_file(dest)
+            if not ok_v:
+                dest.unlink(missing_ok=True)
+                raise RuntimeError(f"FFprobe validation failed for Drive video '{title}': {v_err}")
+
+            print(
+                f"[google_drive] Download & FFprobe VERIFIED: '{title}' "
+                f"(drive_id={file_id}, size={actual_size} bytes, dur={probed_dur:.2f}s, path={dest.name})",
+                flush=True,
+            )
+            return {
+                "ok": True,
+                "path": dest,
+                "drive_file_id": file_id,
+                "filename": title,
+                "file_size_bytes": actual_size,
+                "duration_sec": probed_dur,
+                "verified_download": True,
+            }
+        except Exception as exc:
             partial.unlink(missing_ok=True)
-            raise
-    return destination
+            dest.unlink(missing_ok=True)
+            last_err = str(exc)
+            print(f"[google_drive] Download attempt {attempt}/{max_retries} failed ({file_id}): {last_err}", flush=True)
+            if attempt < max_retries:
+                time.sleep(2.0 * attempt)
+
+    raise RuntimeError(f"Failed downloading/validating Google Drive video '{title}' ({file_id}): {last_err}")
+
+
+def download_gameplay_video(asset: dict[str, Any]) -> Path:
+    res = download_gameplay_video_verified(asset, run_id="direct")
+    return Path(res["path"])
 
 
 async def stream_gameplay_video(file_id: str, range_header: str | None) -> StreamingResponse:

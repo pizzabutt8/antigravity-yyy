@@ -186,6 +186,7 @@ async def compose_parkour_short(
     matched_beats: list[dict[str, Any]],
     worker_name: str = "Mika",
     on_progress: Any = None,
+    background_source: str = "auto",
 ) -> dict[str, Any]:
     """Compose 1080x1920 9:16 MP4 combining parkour gameplay, timed image overlays, Hindi captions & emojis."""
     work_dir = TEMP_DIR / project_id
@@ -195,7 +196,22 @@ async def compose_parkour_short(
     out_w, out_h = (540, 960) if low_mem else (1080, 1920)
     target_fps = 24 if low_mem else 30
 
-    from backend.services.gameplay_rotation import verify_video_file
+    # Resolve explicit background source policy: cloud mode ALWAYS enforces google_drive exclusively!
+    policy = (background_source or "auto").strip().lower()
+    if policy == "auto":
+        env_policy = os.getenv("BACKGROUND_SOURCE", "").strip().lower()
+        if env_policy in ("google_drive", "local"):
+            policy = env_policy
+        elif os.getenv("GITHUB_ACTIONS") == "true":
+            policy = "google_drive"
+        else:
+            policy = "local"
+
+    from backend.services.gameplay_rotation import (
+        commit_gameplay_used,
+        peek_rotation_candidates,
+        verify_video_file,
+    )
     from backend.services.media_verifier import download_verified_image_from_supabase, resolve_local_media_path
 
     gp_path: Path | None = None
@@ -203,56 +219,105 @@ async def compose_parkour_short(
     gameplay_id = ""
     gameplay_drive_file_id = ""
     gameplay_title = ""
+    gameplay_file_size = 0
+    background_selected_at = ""
+    background_download_verified = False
+    background_render_verified = False
     rotation_meta: dict[str, Any] = {}
     cleanup_temp_gp = False
     tried_ids: set[str] = set()
-    include_drive = os.getenv("GITHUB_ACTIONS") == "true"
+    drive_errors: list[str] = []
 
-    # Rotate through ALL available gameplay clips, skipping missing/corrupted videos cleanly
-    for _ in range(10):
-        gp, meta = _pick_gameplay_asset(include_google_drive=include_drive, exclude_ids=tried_ids)
-        if not gp:
-            break
-        tried_ids.add(gp["id"])
-        rotation_meta = meta
-        cand: Path | None = None
-        if gp.get("source_type") == "google_drive":
+    ordered_candidates, peek_meta = peek_rotation_candidates(
+        source_policy=policy,
+        include_google_drive=(policy == "google_drive"),
+        exclude_ids=tried_ids,
+    )
+    print(
+        f"[Mika] Background source policy='{policy}': {len(ordered_candidates)} eligible active video(s) "
+        f"(cycle={peek_meta.get('cycle_number')}, backend={peek_meta.get('backend')}).",
+        flush=True,
+    )
+
+    if policy == "google_drive" and not ordered_candidates:
+        raise RuntimeError(
+            "DRIVE-ONLY POLICY: No active videos found in Google Drive folder 'Lapemint_Background_Library'. "
+            "Upload and activate at least one gameplay video in Parkour Library. Refusing to use any local/default fallback."
+        )
+
+    # Try candidates in shuffle-bag order; commit USED state ONLY after download & FFprobe succeed!
+    for gp in ordered_candidates[:10]:
+        cand_id = str(gp["id"])
+        cand_drive_id = str(gp.get("drive_file_id") or "").strip()
+        cand_title = str(gp.get("title") or cand_id)
+        tried_ids.add(cand_id)
+        if cand_drive_id:
+            tried_ids.add(cand_drive_id)
+
+        if policy == "google_drive":
+            if gp.get("source_type") != "google_drive" or not cand_drive_id:
+                drive_errors.append(f"{cand_title}: not a valid google_drive record")
+                continue
             try:
-                from backend.services.google_drive import download_gameplay_video
-                cand = await asyncio.to_thread(download_gameplay_video, gp)
+                from backend.services.google_drive import download_gameplay_video_verified
+                dl_res = await asyncio.to_thread(
+                    download_gameplay_video_verified, gp, run_id=project_id, max_retries=2
+                )
+                gp_path = Path(dl_res["path"])
+                gp_dur = float(dl_res["duration_sec"])
+                gameplay_id = cand_id
+                gameplay_drive_file_id = cand_drive_id
+                gameplay_title = cand_title
+                gameplay_file_size = int(dl_res["file_size_bytes"])
+                background_download_verified = True
+                background_selected_at = utc_now()
                 cleanup_temp_gp = True
+                rotation_meta = commit_gameplay_used(gp, source_policy="google_drive", include_google_drive=True)
+                print(
+                    f"[Mika] [DRIVE-ONLY] VERIFIED background selected: '{gameplay_title}' "
+                    f"(drive_file_id={gameplay_drive_file_id}, size={gameplay_file_size} bytes, dur={gp_dur:.2f}s)",
+                    flush=True,
+                )
+                break
             except Exception as exc:
-                print(f"[Mika] Skipping Google Drive gameplay {gp['id']}: {exc}", flush=True)
+                err_s = f"{cand_title} ({cand_drive_id}): {exc}"
+                drive_errors.append(err_s)
+                print(f"[Mika] [DRIVE-ONLY] Candidate failed, trying next Drive video: {err_s}", flush=True)
+                log_activity(worker_name, f"Skipped failed Drive video '{cand_title}': {exc}", level="warn")
                 continue
         else:
             cand = resolve_local_media_path(gp["file_path"], kind="gameplay")
             if not cand.exists():
                 from backend.services.supabase_backup import ensure_local_file_from_supabase
                 await asyncio.to_thread(ensure_local_file_from_supabase, cand)
-
-        if cand is not None:
             ok_v, probed_dur, v_err = await asyncio.to_thread(verify_video_file, cand)
             if ok_v:
                 gp_path = cand
                 gp_dur = probed_dur or float(gp.get("duration_sec") or 0.0)
-                gameplay_id = gp["id"]
-                gameplay_drive_file_id = str(gp.get("drive_file_id") or "")
-                gameplay_title = str(gp.get("title") or cand.name)
+                gameplay_id = cand_id
+                gameplay_drive_file_id = cand_drive_id
+                gameplay_title = cand_title
+                gameplay_file_size = int(cand.stat().st_size)
+                background_download_verified = True
+                background_selected_at = utc_now()
+                rotation_meta = commit_gameplay_used(gp, source_policy=policy, include_google_drive=False)
                 break
-            print(f"[Mika] Skipping invalid/corrupt gameplay {gp['id']} ({v_err})", flush=True)
-            log_activity(worker_name, f"Skipped invalid gameplay '{gp.get('title') or gp['id']}' ({v_err})", level="warn")
+            print(f"[Mika] Skipping invalid/corrupt gameplay {cand_id} ({v_err})", flush=True)
+            log_activity(worker_name, f"Skipped invalid gameplay '{cand_title}' ({v_err})", level="warn")
 
     if gp_path is None:
-        if os.getenv("GITHUB_ACTIONS") == "true":
+        if policy == "google_drive":
             raise RuntimeError(
-                "No valid active parkour background video is available (Google Drive / Supabase). "
-                "Upload and activate at least one gameplay video in PARKOUR BACKGROUND LIBRARY."
+                "DRIVE-ONLY POLICY: All active Google Drive parkour videos failed download/FFprobe validation "
+                f"({'; '.join(drive_errors[:4])}). Refusing to use any local/default fallback."
             )
         gp_path = await asyncio.to_thread(_ensure_demo_parkour_fallback)
         gp_dur = 6.0
         gameplay_id = "starter_demo"
         gameplay_title = gp_path.name
-        log_activity(worker_name, "No valid parkour gameplay available — using temporary starter loop", level="warn")
+        gameplay_file_size = int(gp_path.stat().st_size) if gp_path.exists() else 0
+        background_selected_at = utc_now()
+        log_activity(worker_name, "No valid local gameplay available — using temporary starter loop", level="warn")
 
     # Verify & download EVERY selected image (both main card + main character cutout) before rendering
     all_img_paths: set[str] = set()
@@ -457,12 +522,28 @@ async def compose_parkour_short(
             str(out_mp4),
         ])
 
-        print(f"[Mika] Step 2/2: Compositing overlays ({out_w}x{out_h}@{target_fps}fps, precut={use_precut_bg})...", flush=True)
+        print(
+            f"[Mika] Step 2/2: Compositing overlays ({out_w}x{out_h}@{target_fps}fps, "
+            f"source={policy}, bg='{gameplay_title}', drive_id='{gameplay_drive_file_id}', "
+            f"input='{Path(gp_path).name}', precut={use_precut_bg})...",
+            flush=True,
+        )
         ff_proc = await asyncio.to_thread(
             subprocess.run, cmd, capture_output=True, text=True, timeout=480 if low_mem else 240
         )
         if ff_proc.returncode != 0 or not out_mp4.exists():
             raise RuntimeError(f"FFmpeg render failed: {ff_proc.stderr[-500:]}")
+
+        # Verify rendered output MP4 via FFprobe (dimensions, codec, playable duration)
+        ok_out, out_dur, out_err = await asyncio.to_thread(verify_video_file, out_mp4)
+        if not ok_out:
+            raise RuntimeError(f"Rendered MP4 failed FFprobe verification: {out_err}")
+        background_render_verified = True
+        print(
+            f"[Mika] Render VERIFIED: source={policy}, bg='{gameplay_title}', "
+            f"drive_id='{gameplay_drive_file_id}', out_dur={out_dur:.2f}s, out_size={out_mp4.stat().st_size} bytes.",
+            flush=True,
+        )
     finally:
         bg_clip.unlink(missing_ok=True)
         if cleanup_temp_gp and gp_path is not None:
@@ -481,11 +562,36 @@ async def compose_parkour_short(
         timeout=20,
     )
 
+    bg_meta = {
+        "background_source": policy,
+        "background_drive_file_id": gameplay_drive_file_id,
+        "background_filename": gameplay_title,
+        "background_file_size": gameplay_file_size,
+        "background_selected_at": background_selected_at,
+        "background_download_verified": background_download_verified,
+        "background_render_verified": background_render_verified,
+        "gameplay_id": gameplay_id,
+        "rotation": rotation_meta,
+    }
+    try:
+        (RENDERS_DIR / f"{project_id}_background.json").write_text(
+            json.dumps(bg_meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception:
+        pass
+
     return {
         "video_path": str(out_mp4),
         "thumb_path": str(out_thumb) if out_thumb.exists() else "",
         "gameplay_id": gameplay_id,
         "gameplay_drive_file_id": gameplay_drive_file_id,
         "gameplay_title": gameplay_title,
+        "background_source": policy,
+        "background_drive_file_id": gameplay_drive_file_id,
+        "background_filename": gameplay_title,
+        "background_file_size": gameplay_file_size,
+        "background_selected_at": background_selected_at,
+        "background_download_verified": background_download_verified,
+        "background_render_verified": background_render_verified,
         "duration_sec": total_duration,
     }

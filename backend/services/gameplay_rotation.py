@@ -223,10 +223,20 @@ def verify_video_file(video_path: Path) -> tuple[bool, float, str]:
         return False, 0.0, f"probe_error:{exc}"
 
 
-def list_candidate_gameplay_assets(include_google_drive: bool = False) -> list[dict[str, Any]]:
-    """Return ALL active gameplay videos (strictly excludes deactivated/inactive clips, remaps stale paths)."""
+def list_candidate_gameplay_assets(
+    include_google_drive: bool = False,
+    *,
+    source_policy: str = "auto",
+) -> list[dict[str, Any]]:
+    """Return eligible active gameplay videos according to explicit source policy:
+
+    - `google_drive`: EXCLUSIVE Google Drive Parkour Library ONLY (never mixes local/Supabase/demo clips).
+    - `local`: Local/Supabase clips only (excludes Drive).
+    - `auto`: Uses `include_google_drive` flag for legacy/local callers.
+    """
     from backend.services.media_verifier import resolve_local_media_path
 
+    policy = (source_policy or "auto").strip().lower()
     with get_conn() as conn:
         rows = [
             dict(r)
@@ -237,103 +247,193 @@ def list_candidate_gameplay_assets(include_google_drive: bool = False) -> list[d
     out = []
     for r in rows:
         src = str(r.get("source_type") or "")
+        drive_id = str(r.get("drive_file_id") or "").strip()
+        if policy == "google_drive":
+            if src == "google_drive" and drive_id:
+                out.append(r)
+            continue
+        if policy == "local":
+            if src != "google_drive" and r.get("file_path"):
+                r["file_path"] = str(resolve_local_media_path(r["file_path"], kind="gameplay"))
+                out.append(r)
+            continue
+        # Legacy 'auto' mode for local studio UI
         if src == "google_drive":
-            if include_google_drive and r.get("drive_file_id"):
+            if include_google_drive and drive_id:
                 out.append(r)
         elif r.get("file_path"):
-            resolved = resolve_local_media_path(r["file_path"], kind="gameplay")
-            r["file_path"] = str(resolved)
+            r["file_path"] = str(resolve_local_media_path(r["file_path"], kind="gameplay"))
             out.append(r)
     return out
 
 
-def _build_shuffled_cycle_queue(available_ids: list[str], last_id: str) -> list[str]:
-    shuffled = list(available_ids)
+def _rotation_key(asset: dict[str, Any], source_policy: str) -> str:
+    """Use stable Google Drive file ID in Drive-only mode so renames never break rotation."""
+    if source_policy == "google_drive" and asset.get("drive_file_id"):
+        return str(asset["drive_file_id"])
+    return str(asset["id"])
+
+
+def _build_shuffled_cycle_queue(available_keys: list[str], last_key: str) -> list[str]:
+    shuffled = list(available_keys)
     random.shuffle(shuffled)
-    # Avoid immediately repeating the last video of the previous cycle when >= 2 clips exist
-    if len(shuffled) >= 2 and last_id and shuffled[0] == last_id:
+    if len(shuffled) >= 2 and last_key and shuffled[0] == last_key:
         swap_idx = random.randint(1, len(shuffled) - 1)
         shuffled[0], shuffled[swap_idx] = shuffled[swap_idx], shuffled[0]
     return shuffled
 
 
-def select_next_gameplay_asset(
+def peek_rotation_candidates(
     *,
-    include_google_drive: bool = False,
+    source_policy: str = "google_drive",
+    include_google_drive: bool = True,
     exclude_ids: set[str] | None = None,
-    rng_seed: int | None = None,
-) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    """Atomically select and persist the next unused gameplay clip from the current rotation cycle.
-
-    Returns (asset_dict_or_None, meta_dict).
-    """
-    if rng_seed is not None:
-        random.seed(rng_seed)
-
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Order active candidates according to persistent shuffle-bag state WITHOUT committing `used_ids` yet."""
     excluded = exclude_ids or set()
     candidates = [
-        a for a in list_candidate_gameplay_assets(include_google_drive=include_google_drive)
-        if a["id"] not in excluded
+        a for a in list_candidate_gameplay_assets(include_google_drive=include_google_drive, source_policy=source_policy)
+        if a["id"] not in excluded and str(a.get("drive_file_id") or "") not in excluded
     ]
     if not candidates:
-        return None, {"backend": "none", "cycle_number": 0, "remaining_in_cycle": 0, "total_candidates": 0}
+        return [], {"backend": "none", "cycle_number": 0, "remaining_in_cycle": 0, "total_candidates": 0, "source_policy": source_policy}
 
-    by_id = {a["id"]: a for a in candidates}
-    available_ids = list(by_id.keys())
+    by_key = {_rotation_key(a, source_policy): a for a in candidates}
+    available_keys = list(by_key.keys())
 
-    # Retry optimistic lock up to 5 times so concurrent workers pick different clips
+    state, backend = _load_rotation_state()
+    cycle = int(state.get("cycle_number") or 1)
+    last_key = str(state.get("last_gameplay_id") or "")
+    queue = [k for k in state.get("queue", []) if k in by_key]
+    used = [k for k in state.get("used_ids", []) if k in by_key]
+
+    known = set(queue) | set(used)
+    newly_added = [k for k in available_keys if k not in known]
+    if newly_added:
+        random.shuffle(newly_added)
+        queue.extend(newly_added)
+
+    if not queue:
+        if used:
+            cycle += 1
+        queue = _build_shuffled_cycle_queue(available_keys, last_key)
+        used = []
+
+    ordered_keys = queue + [k for k in used if k not in queue]
+    ordered_assets = [by_key[k] for k in ordered_keys if k in by_key]
+    return ordered_assets, {
+        "backend": backend,
+        "cycle_number": cycle,
+        "version": int(state.get("version") or 0),
+        "queue": queue,
+        "used_ids": used,
+        "last_key": last_key,
+        "total_candidates": len(available_keys),
+        "source_policy": source_policy,
+    }
+
+
+def commit_gameplay_used(
+    chosen_asset: dict[str, Any],
+    *,
+    source_policy: str = "google_drive",
+    include_google_drive: bool = True,
+) -> dict[str, Any]:
+    """Commit a video as USED in persistent rotation state ONLY AFTER download & FFprobe succeed."""
+    chosen_key = _rotation_key(chosen_asset, source_policy)
+    candidates = list_candidate_gameplay_assets(include_google_drive=include_google_drive, source_policy=source_policy)
+    by_key = {_rotation_key(a, source_policy): a for a in candidates}
+    available_keys = list(by_key.keys())
+
     for _attempt in range(5):
         state, backend = _load_rotation_state()
         expected_ver = int(state.get("version") or 0)
         cycle = int(state.get("cycle_number") or 1)
-        last_id = str(state.get("last_gameplay_id") or "")
-        # Prune deleted/excluded IDs from saved queue & used list
-        queue = [gid for gid in state.get("queue", []) if gid in by_id]
-        used = [gid for gid in state.get("used_ids", []) if gid in by_id]
+        last_key = str(state.get("last_gameplay_id") or "")
+        queue = [k for k in state.get("queue", []) if k in by_key]
+        used = [k for k in state.get("used_ids", []) if k in by_key]
 
-        # Include newly added gameplay videos in the current cycle without resetting history!
         known = set(queue) | set(used)
-        newly_added = [gid for gid in available_ids if gid not in known]
+        newly_added = [k for k in available_keys if k not in known]
         if newly_added:
             random.shuffle(newly_added)
             queue.extend(newly_added)
 
         if not queue:
-            # All available videos were used — advance to a brand new shuffled cycle!
             if used:
                 cycle += 1
-            queue = _build_shuffled_cycle_queue(available_ids, last_id)
+            queue = _build_shuffled_cycle_queue(available_keys, last_key)
             used = []
 
-        chosen_id = queue.pop(0)
-        used.append(chosen_id)
+        if chosen_key in queue:
+            queue.remove(chosen_key)
+        elif chosen_key not in used:
+            # New cycle reconciliation
+            if len(used) >= len(available_keys) - 1:
+                cycle += 1
+                used = []
+        if chosen_key not in used:
+            used.append(chosen_key)
+
         new_state = {
             "cycle_number": cycle,
             "queue": queue,
             "used_ids": used,
-            "last_gameplay_id": chosen_id,
+            "last_gameplay_id": chosen_key,
         }
         if _save_rotation_state(new_state, expected_ver, backend):
             meta = {
                 "backend": backend,
+                "source_policy": source_policy,
                 "cycle_number": cycle,
-                "selected_id": chosen_id,
+                "selected_id": chosen_asset["id"],
+                "selected_key": chosen_key,
                 "remaining_in_cycle": len(queue),
-                "total_candidates": len(available_ids),
+                "total_candidates": len(available_keys),
             }
             print(
-                f"[gameplay_rotation] Selected '{by_id[chosen_id].get('title') or chosen_id}' "
-                f"(id={chosen_id}, cycle={cycle}, remaining={len(queue)}/{len(available_ids)}, backend={backend})",
+                f"[gameplay_rotation] COMMITTED '{chosen_asset.get('title') or chosen_key}' "
+                f"(key={chosen_key}, cycle={cycle}, remaining={len(queue)}/{len(available_keys)}, "
+                f"policy={source_policy}, backend={backend})",
                 flush=True,
             )
-            return by_id[chosen_id], meta
+            return meta
 
-    # Fallback if contention persisted after 5 optimistic retries
-    fallback = random.choice(candidates)
-    return fallback, {
-        "backend": "contention_fallback",
+    return {
+        "backend": "contention_no_commit",
+        "source_policy": source_policy,
         "cycle_number": 0,
-        "selected_id": fallback["id"],
+        "selected_id": chosen_asset["id"],
+        "selected_key": chosen_key,
         "remaining_in_cycle": 0,
-        "total_candidates": len(available_ids),
+        "total_candidates": len(available_keys),
     }
+
+
+def select_next_gameplay_asset(
+    *,
+    include_google_drive: bool = False,
+    source_policy: str = "auto",
+    exclude_ids: set[str] | None = None,
+    rng_seed: int | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Atomically select and persist the next unused gameplay clip from the current rotation cycle."""
+    if rng_seed is not None:
+        random.seed(rng_seed)
+
+    ordered, _peek_meta = peek_rotation_candidates(
+        source_policy=source_policy,
+        include_google_drive=include_google_drive,
+        exclude_ids=exclude_ids,
+    )
+    if not ordered:
+        return None, {
+            "backend": "none",
+            "source_policy": source_policy,
+            "cycle_number": 0,
+            "remaining_in_cycle": 0,
+            "total_candidates": 0,
+        }
+    chosen = ordered[0]
+    meta = commit_gameplay_used(chosen, source_policy=source_policy, include_google_drive=include_google_drive)
+    return chosen, meta

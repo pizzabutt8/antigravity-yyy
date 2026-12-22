@@ -183,18 +183,29 @@ async def _execute_daily_short_job(job: dict[str, Any], worker_id: str) -> dict[
     job_id = job["id"]
     update_job(job_id, status="processing", auto_publish=False)
 
+    # Enforce EXCLUSIVE Google Drive background library for ALL cloud-generated Shorts
+    os.environ["BACKGROUND_SOURCE"] = "google_drive"
+
     # Ensure media assets (including newly uploaded Supabase cloud image packs & Drive videos) are restored locally
     await asyncio.to_thread(restore_media_files_sync)
     from backend.services.media_verifier import repair_stale_media_paths_in_sqlite
     await asyncio.to_thread(repair_stale_media_paths_in_sqlite)
     from backend.services.cloud_image_packs import sync_cloud_image_packs_to_sqlite
     await asyncio.to_thread(sync_cloud_image_packs_to_sqlite)
-    try:
-        from backend.services.google_drive import sync_drive_videos_with_supabase
-        drive_sync = await asyncio.to_thread(sync_drive_videos_with_supabase)
-        print(f"[cloud_worker] Drive sync: {json.dumps(drive_sync)}", flush=True)
-    except Exception as exc:
-        print(f"[cloud_worker] Drive sync error: {exc}", flush=True)
+
+    from backend.services.google_drive import sync_drive_videos_with_supabase
+    drive_sync = await asyncio.to_thread(sync_drive_videos_with_supabase)
+    print(f"[cloud_worker] Drive sync: {json.dumps(drive_sync)}", flush=True)
+    if not drive_sync.get("ok"):
+        raise RuntimeError(
+            f"DRIVE-ONLY POLICY: Google Drive synchronization failed ({'; '.join(drive_sync.get('errors') or ['unknown'])}). "
+            "Stopping generation — refusing to use any local/default background."
+        )
+    if int(drive_sync.get("active_count") or 0) < 1:
+        raise RuntimeError(
+            "DRIVE-ONLY POLICY: No active videos found in Google Drive folder 'Lapemint_Background_Library'. "
+            "Upload and activate at least one gameplay video in Parkour Library before generating Shorts."
+        )
 
     category = str(job.get("category") or "Minecraft Mysteries")
     avoid_topics = list(job.get("previous_topics") or [])
@@ -204,6 +215,7 @@ async def _execute_daily_short_job(job: dict[str, Any], worker_id: str) -> dict[
         wait_for_completion=True,
         avoid_topics=avoid_topics,
         strict_uploaded_only=True,
+        background_source="google_drive",
     )
     project_id = str(res.get("project_id") or "")
     if not project_id:
@@ -243,19 +255,42 @@ async def _execute_daily_short_job(job: dict[str, Any], worker_id: str) -> dict[
     gp_id = str(proj.get("gameplay_id") or "")
     gp_drive_id = ""
     gp_title = ""
+    bg_meta: dict[str, Any] = {}
+    bg_meta_path = RENDERS_DIR / f"{project_id}_background.json"
+    if bg_meta_path.exists():
+        try:
+            bg_meta = json.loads(bg_meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            bg_meta = {}
     if gp_id:
         with get_conn() as conn:
             gp_row = conn.execute(
-                "SELECT title, drive_file_id FROM gameplay_assets WHERE id = ?", (gp_id,)
+                "SELECT title, drive_file_id, file_size_bytes FROM gameplay_assets WHERE id = ?", (gp_id,)
             ).fetchone()
         if gp_row:
             gp_title = str(gp_row["title"] or "")
             gp_drive_id = str(gp_row["drive_file_id"] or "")
+
+    bg_source = str(bg_meta.get("background_source") or ("google_drive" if gp_drive_id else "unknown"))
+    bg_drive_id = str(bg_meta.get("background_drive_file_id") or gp_drive_id)
+    bg_filename = str(bg_meta.get("background_filename") or gp_title)
+    bg_file_size = int(bg_meta.get("background_file_size") or 0)
+    bg_selected_at = str(bg_meta.get("background_selected_at") or utc_now())
+    bg_dl_verified = bool(bg_meta.get("background_download_verified", False))
+    bg_render_verified = bool(bg_meta.get("background_render_verified", False))
+
+    if bg_source != "google_drive" or not bg_drive_id or not bg_dl_verified or not bg_render_verified:
+        raise RuntimeError(
+            f"DRIVE-ONLY VERIFICATION FAILED for project {project_id}: "
+            f"source={bg_source}, drive_file_id={bg_drive_id or 'MISSING'}, "
+            f"download_verified={bg_dl_verified}, render_verified={bg_render_verified}."
+        )
     now = utc_now()
 
     log_activity(
         "System",
-        f"Cloud worker {worker_id} rendered Short '{title}' ({duration_sec:.1f}s, bg={gp_title or gp_id}) -> queued for mandatory VIDEO REVIEW",
+        f"Cloud worker {worker_id} rendered Short '{title}' ({duration_sec:.1f}s, "
+        f"source={bg_source}, bg='{bg_filename}', drive_id={bg_drive_id}) -> queued for mandatory VIDEO REVIEW",
         project_id=project_id,
     )
     return {
@@ -269,13 +304,23 @@ async def _execute_daily_short_job(job: dict[str, Any], worker_id: str) -> dict[
         "review_video_storage_key": storage_key,
         "thumbnail_storage_key": thumb_key,
         "gameplay_id": gp_id,
-        "gameplay_drive_file_id": gp_drive_id,
-        "gameplay_title": gp_title,
+        "gameplay_drive_file_id": bg_drive_id,
+        "gameplay_title": bg_filename,
+        "background_source": bg_source,
+        "background_drive_file_id": bg_drive_id,
+        "background_filename": bg_filename,
+        "background_file_size": bg_file_size,
+        "background_selected_at": bg_selected_at,
+        "background_download_verified": bg_dl_verified,
+        "background_render_verified": bg_render_verified,
         "generated_at": now,
         "auto_publish": False,
         "youtube_video_id": "",
         "youtube_url": "",
-        "message": f"Rendered Short ready for review (project={project_id}, bg={gp_drive_id or gp_id}, storage={storage_key}).",
+        "message": (
+            f"Rendered Short ready for review (project={project_id}, source={bg_source}, "
+            f"bg='{bg_filename}', drive_id={bg_drive_id}, storage={storage_key})."
+        ),
     }
 
 
@@ -400,6 +445,13 @@ async def process_due_jobs(
                     "gameplay_id": out.get("gameplay_id", ""),
                     "gameplay_drive_file_id": out.get("gameplay_drive_file_id", ""),
                     "gameplay_title": out.get("gameplay_title", ""),
+                    "background_source": out.get("background_source", ""),
+                    "background_drive_file_id": out.get("background_drive_file_id", ""),
+                    "background_filename": out.get("background_filename", ""),
+                    "background_file_size": int(out.get("background_file_size") or 0),
+                    "background_selected_at": out.get("background_selected_at") or None,
+                    "background_download_verified": bool(out.get("background_download_verified", False)),
+                    "background_render_verified": bool(out.get("background_render_verified", False)),
                     "generated_at": out.get("generated_at", now),
                     "auto_publish": False,
                 })

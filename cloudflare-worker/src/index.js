@@ -1384,6 +1384,10 @@ export default {
               last_gameplay_id: String(rr.last_gameplay_id || ""),
               queue_ids: queueIds,
               used_ids: usedIds,
+              last_sync_at: rr.last_sync_at || null,
+              last_sync_status: String(rr.last_sync_status || ""),
+              last_sync_error: String(rr.last_sync_error || ""),
+              last_sync_total: Number(rr.last_sync_total || 0),
             };
           }
         } catch (_err) {

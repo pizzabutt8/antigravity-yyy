@@ -391,20 +391,32 @@ export const ParkourLibraryView: React.FC = () => {
       )}
 
       {rotation && (
-        <div className="rounded-xl bg-slate-950 border border-slate-800 p-3 text-xs flex flex-wrap gap-4 items-center">
+        <div className="rounded-xl bg-slate-950 border border-slate-800 p-3 text-xs flex flex-wrap gap-x-4 gap-y-1.5 items-center">
           <span className="text-slate-400">
-            Shuffle-Bag Rotation: <strong className="text-emerald-300">Cycle #{rotation.cycle_number}</strong>
+            Source Policy: <strong className="text-emerald-300">GOOGLE DRIVE ONLY</strong>
           </span>
           <span className="text-slate-400">
-            Remaining in cycle: <strong className="text-white">{rotation.remaining_in_cycle}</strong>
+            Drive Videos: <strong className="text-white">{videos.length} total</strong> ({activeCount} active, {videos.length - activeCount} inactive)
           </span>
           <span className="text-slate-400">
-            Used this cycle: <strong className="text-white">{rotation.used_count}</strong>
+            Rotation: <strong className="text-emerald-300">Cycle #{rotation.cycle_number}</strong> · {rotation.remaining_in_cycle} remaining · {rotation.used_count} used
           </span>
+          {rotation.last_sync_at && (
+            <span className="text-slate-400">
+              Last Sync:{' '}
+              <strong className={rotation.last_sync_status === 'failed' ? 'text-rose-300' : 'text-emerald-300'}>
+                {rotation.last_sync_status || 'ok'}
+              </strong>{' '}
+              ({new Date(rotation.last_sync_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST)
+            </span>
+          )}
           {rotation.last_gameplay_id && (
             <span className="text-slate-400 font-mono text-[11px]">
-              Last: {rotation.last_gameplay_id}
+              Last Drive ID: {rotation.last_gameplay_id}
             </span>
+          )}
+          {rotation.last_sync_error && (
+            <span className="text-rose-300 text-[11px] w-full">Sync Error: {rotation.last_sync_error}</span>
           )}
         </div>
       )}
@@ -511,6 +523,13 @@ export const ParkourLibraryView: React.FC = () => {
                     </span>
                     <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 uppercase">
                       {v.upload_status || 'ready'}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full font-bold ${
+                        v.is_active ? 'bg-cyan-500/15 text-cyan-300' : 'bg-rose-500/15 text-rose-300'
+                      }`}
+                    >
+                      {v.is_active ? 'Cloud Eligible' : 'Excluded'}
                     </span>
                   </div>
                   <div className="text-[11px] text-slate-400">

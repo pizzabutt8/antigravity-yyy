@@ -110,10 +110,23 @@ const PendingReviewCard: React.FC<ReviewCardProps> = ({ job, defaultPrivacy, bus
             {job.replacement_count > 0 ? `Replacement #${job.replacement_count}/${job.max_replacements}` : 'Original'}
           </span>
         </div>
-        {(job.gameplay_title || job.gameplay_drive_file_id || job.gameplay_id) && (
-          <div className="mt-1.5 text-[10px] text-emerald-300/90 text-center max-w-[270px] truncate" title={job.gameplay_drive_file_id || job.gameplay_id}>
-            BG: {job.gameplay_title || job.gameplay_id}
-            {job.gameplay_drive_file_id ? ` (${job.gameplay_drive_file_id.slice(0, 8)}…)` : ''}
+        {(job.background_filename || job.gameplay_title || job.background_drive_file_id || job.gameplay_drive_file_id) && (
+          <div
+            className="mt-1.5 text-[10px] text-emerald-300/95 text-center max-w-[270px] space-y-0.5"
+            title={job.background_drive_file_id || job.gameplay_drive_file_id || job.gameplay_id}
+          >
+            <div className="truncate font-semibold">
+              BG [{(job.background_source || 'google_drive').toUpperCase()}]: {job.background_filename || job.gameplay_title}
+            </div>
+            {(job.background_drive_file_id || job.gameplay_drive_file_id) && (
+              <div className="font-mono text-[9px] text-slate-400 truncate">
+                Drive ID: {job.background_drive_file_id || job.gameplay_drive_file_id}
+                {job.background_file_size > 0
+                  ? ` · ${(job.background_file_size / 1024 / 1024).toFixed(1)} MB`
+                  : ''}
+                {job.background_download_verified && job.background_render_verified ? ' · ✓ Verified' : ''}
+              </div>
+            )}
           </div>
         )}
       </div>
